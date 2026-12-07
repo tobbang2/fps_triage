@@ -1,0 +1,5 @@
+node_modules/
+dist/
+raw_models/
+.DS_Store
+*.local
