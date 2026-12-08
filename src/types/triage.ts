@@ -2,6 +2,21 @@ export type TriageTag = 'RED' | 'YELLOW' | 'GREEN' | 'BLACK';
 
 export type BodyZone = 'HEAD' | 'SHOULDER' | 'CHEST' | 'ABDOMEN' | 'ARMS' | 'LEGS';
 
+export type BodyPartKey =
+  | 'HEAD'
+  | 'CHEST'
+  | 'LEFT_ARM'
+  | 'RIGHT_ARM'
+  | 'LEFT_LEG'
+  | 'RIGHT_LEG';
+
+export interface HoveredBodyPartInfo {
+  patientId: string;
+  zone: BodyZone;
+  bodyPartKey: BodyPartKey;
+  bodyPartLabel: string;
+}
+
 export type ActionKey = 'Q' | 'W' | 'E' | 'R';
 
 export type PatientPose = 'WALKING_LIMP' | 'SUPINE' | 'SEMI_SITTING' | 'SITTING';

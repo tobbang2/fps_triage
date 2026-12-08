@@ -1,7 +1,8 @@
-import { useMemo, useRef } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
 import { VEHICLE_COLLIDERS, VehicleCollider } from '../../constants/world';
+import { SHARED_BLOB_SHADOW_GEO, SHARED_BLOB_SHADOW_MAT } from './sharedResources';
 
 const SEDAN_COLORS: Record<string, string> = {
   'car-1': '#9ca3af', // Silver
@@ -24,19 +25,18 @@ function Wheel({ position }: { position: [number, number, number] }) {
 }
 
 const STROBE_CYCLE_SEC = 0.9;
+const _strobeState = { red: 0, blue: 0 };
 
 /**
  * Computes irregular 119 emergency double-strobe pulse intensities [0..1]
- * Pattern: Red 2x short flashes -> asymmetric cross-over -> Blue 2x short flashes
+ * into reusable module-level `_strobeState` to avoid per-frame allocations.
  */
-function sampleDoubleStrobe(elapsedTime: number): { red: number; blue: number } {
+function sampleDoubleStrobe(elapsedTime: number): void {
   const t = elapsedTime % STROBE_CYCLE_SEC;
   const redOn = (t >= 0.0 && t < 0.08) || (t >= 0.14 && t < 0.23);
   const blueOn = (t >= 0.41 && t < 0.49) || (t >= 0.55 && t < 0.65);
-  return {
-    red: redOn ? 1 : 0,
-    blue: blueOn ? 1 : 0,
-  };
+  _strobeState.red = redOn ? 1 : 0;
+  _strobeState.blue = blueOn ? 1 : 0;
 }
 
 /**
@@ -49,9 +49,13 @@ function AmbulanceMesh({ collider }: { collider: VehicleCollider }) {
   const blueBarMatRef = useRef<THREE.MeshStandardMaterial>(null);
   const redLightRef = useRef<THREE.PointLight>(null);
   const blueLightRef = useRef<THREE.PointLight>(null);
+  const strobeTimeRef = useRef(0);
 
-  useFrame(({ clock }) => {
-    const { red, blue } = sampleDoubleStrobe(clock.elapsedTime);
+  useFrame((_, delta) => {
+    const dt = Number.isFinite(delta) ? Math.min(Math.max(delta, 0), 0.05) : 0;
+    strobeTimeRef.current = (strobeTimeRef.current + dt) % STROBE_CYCLE_SEC;
+    sampleDoubleStrobe(strobeTimeRef.current);
+    const { red, blue } = _strobeState;
 
     if (redBarMatRef.current) {
       redBarMatRef.current.emissiveIntensity = red > 0 ? 4.2 : 0.12;
@@ -60,10 +64,10 @@ function AmbulanceMesh({ collider }: { collider: VehicleCollider }) {
       blueBarMatRef.current.emissiveIntensity = blue > 0 ? 4.2 : 0.12;
     }
     if (redLightRef.current) {
-      redLightRef.current.intensity = red > 0 ? 48 : 0;
+      redLightRef.current.intensity = red > 0 ? 28 : 0;
     }
     if (blueLightRef.current) {
-      blueLightRef.current.intensity = blue > 0 ? 48 : 0;
+      blueLightRef.current.intensity = blue > 0 ? 28 : 0;
     }
   });
 
@@ -77,10 +81,19 @@ function AmbulanceMesh({ collider }: { collider: VehicleCollider }) {
       position={collider.position}
       rotation={[0, collider.rotationY, 0]}
     >
+      {/* Shared Ground Blob Shadow */}
+      <mesh
+        geometry={SHARED_BLOB_SHADOW_GEO}
+        material={SHARED_BLOB_SHADOW_MAT}
+        position={[0, 0.01, 0]}
+        rotation={[-Math.PI / 2, 0, 0]}
+        scale={[w * 0.68, l * 0.58, 1]}
+      />
+
       {/* Inner rotated group so front faces +Z (crash site) and rear faces -Z (safe zone) */}
       <group rotation={[0, Math.PI, 0]}>
         {/* Rear medical box cabin */}
-        <mesh position={[0, 1.44, 0.95]} castShadow receiveShadow>
+        <mesh position={[0, 1.44, 0.95]}>
           <boxGeometry args={[w, h - 0.48, 3.65]} />
           <meshStandardMaterial color="#f1f5f9" roughness={0.35} metalness={0.15} />
         </mesh>
@@ -123,12 +136,12 @@ function AmbulanceMesh({ collider }: { collider: VehicleCollider }) {
         </group>
 
         {/* Front driver cab */}
-        <mesh position={[0, 1.12, -1.65]} castShadow receiveShadow>
+        <mesh position={[0, 1.12, -1.65]}>
           <boxGeometry args={[w - 0.14, 1.36, 1.65]} />
           <meshStandardMaterial color="#f1f5f9" roughness={0.35} metalness={0.15} />
         </mesh>
         {/* Front hood */}
-        <mesh position={[0, 0.84, -2.48]} castShadow receiveShadow>
+        <mesh position={[0, 0.84, -2.48]}>
           <boxGeometry args={[w - 0.18, 0.7, 0.8]} />
           <meshStandardMaterial color="#f1f5f9" roughness={0.35} metalness={0.15} />
         </mesh>
@@ -230,8 +243,8 @@ function AmbulanceMesh({ collider }: { collider: VehicleCollider }) {
             ref={redLightRef}
             position={[-0.75, 0.42, -0.2]}
             color="#ff1e27"
-            intensity={48}
-            distance={34}
+            intensity={28}
+            distance={14}
             decay={1.5}
             castShadow={false}
           />
@@ -240,7 +253,7 @@ function AmbulanceMesh({ collider }: { collider: VehicleCollider }) {
             position={[0.75, 0.42, -0.2]}
             color="#1e6bff"
             intensity={0}
-            distance={34}
+            distance={14}
             decay={1.5}
             castShadow={false}
           />
@@ -256,24 +269,46 @@ function AmbulanceMesh({ collider }: { collider: VehicleCollider }) {
   );
 }
 
+const STEAM_PUFFS = Array.from({ length: 4 }, (_, i) => ({
+  phase: i / 4,
+  offsetX: Math.sin(i * 2.3) * 0.25,
+  offsetZ: Math.cos(i * 1.7) * 0.22,
+  speed: 0.32 + (i % 3) * 0.06,
+}));
+
 function EngineSteam({ position }: { position: [number, number, number] }) {
   const groupRef = useRef<THREE.Group>(null);
-  const puffs = useMemo(
-    () =>
-      Array.from({ length: 5 }, (_, i) => ({
-        phase: i / 5,
-        offsetX: Math.sin(i * 2.3) * 0.25,
-        offsetZ: Math.cos(i * 1.7) * 0.22,
-        speed: 0.32 + (i % 3) * 0.06,
-      })),
+  const elapsedRef = useRef(0);
+  const steamPool = useMemo(
+    () => ({
+      geo: new THREE.DodecahedronGeometry(0.38, 0),
+      mat: new THREE.MeshStandardMaterial({
+        color: '#cbd5e1',
+        transparent: true,
+        opacity: 0.16,
+        depthWrite: false,
+        roughness: 1,
+      }),
+    }),
     []
   );
 
-  useFrame(({ clock }) => {
+  useEffect(() => {
+    return () => {
+      steamPool.geo.dispose();
+      steamPool.mat.dispose();
+    };
+  }, [steamPool]);
+
+  useFrame((_, delta) => {
+    const dt = Number.isFinite(delta) ? Math.min(Math.max(delta, 0), 0.05) : 0;
     if (!groupRef.current) return;
-    const t = clock.elapsedTime;
-    groupRef.current.children.forEach((child, idx) => {
-      const p = puffs[idx];
+    elapsedRef.current += dt;
+    const t = elapsedRef.current;
+    const children = groupRef.current.children;
+    for (let idx = 0; idx < children.length; idx++) {
+      const child = children[idx];
+      const p = STEAM_PUFFS[idx];
       const life = (t * p.speed + p.phase) % 1;
       child.position.set(
         p.offsetX + Math.sin(t * 1.1 + idx) * 0.16 * life,
@@ -281,24 +316,16 @@ function EngineSteam({ position }: { position: [number, number, number] }) {
         p.offsetZ + life * 0.2
       );
       child.scale.setScalar(0.22 + life * 0.6);
-      const mat = (child as THREE.Mesh).material as THREE.MeshStandardMaterial;
-      mat.opacity = Math.sin(life * Math.PI) * 0.2;
-    });
+      if (idx === 0) {
+        steamPool.mat.opacity = Math.sin(life * Math.PI) * 0.18;
+      }
+    }
   });
 
   return (
     <group ref={groupRef} position={position}>
-      {puffs.map((_, idx) => (
-        <mesh key={idx}>
-          <dodecahedronGeometry args={[0.38, 1]} />
-          <meshStandardMaterial
-            color="#cbd5e1"
-            transparent
-            opacity={0.18}
-            depthWrite={false}
-            roughness={1}
-          />
-        </mesh>
+      {STEAM_PUFFS.map((_, idx) => (
+        <mesh key={idx} geometry={steamPool.geo} material={steamPool.mat} />
       ))}
     </group>
   );
@@ -309,14 +336,17 @@ function EngineSteam({ position }: { position: [number, number, number] }) {
  */
 function CrashedSedanMesh({ collider }: { collider: VehicleCollider }) {
   const hazardMatsRef = useRef<THREE.MeshStandardMaterial[]>([]);
+  const hazardTimeRef = useRef(0);
   const bodyColor = SEDAN_COLORS[collider.id] ?? '#6b7280';
 
   const [w, , l] = collider.size; // 1.9, 1.5, 4.5
   const halfW = w / 2;
   const halfL = l / 2;
 
-  useFrame(({ clock }) => {
-    const on = Math.sin(clock.elapsedTime * 6.0) > 0;
+  useFrame((_, delta) => {
+    const dt = Number.isFinite(delta) ? Math.min(Math.max(delta, 0), 0.05) : 0;
+    hazardTimeRef.current += dt;
+    const on = Math.sin(hazardTimeRef.current * 6.0) > 0;
     const intensity = on ? 2.6 : 0.12;
     for (const mat of hazardMatsRef.current) {
       if (mat) mat.emissiveIntensity = intensity;
@@ -333,14 +363,23 @@ function CrashedSedanMesh({ collider }: { collider: VehicleCollider }) {
       position={collider.position}
       rotation={[0, collider.rotationY, 0]}
     >
+      {/* Shared Ground Blob Shadow */}
+      <mesh
+        geometry={SHARED_BLOB_SHADOW_GEO}
+        material={SHARED_BLOB_SHADOW_MAT}
+        position={[0, 0.01, 0]}
+        rotation={[-Math.PI / 2, 0, 0]}
+        scale={[w * 0.68, l * 0.58, 1]}
+      />
+
       {/* Lower main body chassis */}
-      <mesh position={[0, 0.58, 0.15]} castShadow receiveShadow>
+      <mesh position={[0, 0.58, 0.15]}>
         <boxGeometry args={[w, 0.58, l - 0.35]} />
         <meshStandardMaterial color={bodyColor} roughness={0.35} metalness={0.55} />
       </mesh>
 
       {/* Passenger cabin */}
-      <mesh position={[0, 1.12, 0.25]} castShadow receiveShadow>
+      <mesh position={[0, 1.12, 0.25]}>
         <boxGeometry args={[w - 0.24, 0.56, 2.1]} />
         <meshStandardMaterial color={bodyColor} roughness={0.35} metalness={0.55} />
       </mesh>
@@ -400,14 +439,6 @@ function CrashedSedanMesh({ collider }: { collider: VehicleCollider }) {
           />
         </mesh>
       ))}
-
-      <pointLight
-        position={[0, 0.65, -halfL - 1.2]}
-        color="#fde68a"
-        intensity={4.5}
-        distance={10}
-        decay={2}
-      />
 
       {/* Red Taillights */}
       {([-0.64, 0.64] as const).map((x, idx) => (

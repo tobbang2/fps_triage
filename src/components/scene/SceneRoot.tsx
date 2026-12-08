@@ -1,5 +1,3 @@
-import { Suspense } from 'react';
-import { Environment } from '@react-three/drei';
 import { Bloom, EffectComposer, Vignette } from '@react-three/postprocessing';
 import { FirstPersonController } from '../player/FirstPersonController';
 import { HighwayEnvironment } from './HighwayEnvironment';
@@ -9,27 +7,14 @@ import { Vehicles } from './Vehicles';
 export function SceneRoot() {
   return (
     <>
-      {/* Night / dawn ambient environment reflections */}
-      <Suspense fallback={null}>
-        <Environment preset="night" />
-      </Suspense>
-
-      {/* Low-intensity dawn twilight ambient & directional shadow light */}
-      <ambientLight intensity={0.24} color="#3b4f7a" />
+      {/* Lightweight dawn sky/ground irradiance without HDR cubemap VRAM overhead */}
+      <hemisphereLight args={['#4b6599', '#111827', 0.45]} />
+      <ambientLight intensity={0.34} color="#3b4f7a" />
       <directionalLight
         position={[-14, 18, 10]}
-        intensity={0.7}
+        intensity={0.85}
         color="#7da2e0"
-        castShadow
-        shadow-mapSize-width={2048}
-        shadow-mapSize-height={2048}
-        shadow-camera-near={1}
-        shadow-camera-far={70}
-        shadow-camera-left={-22}
-        shadow-camera-right={22}
-        shadow-camera-top={26}
-        shadow-camera-bottom={-26}
-        shadow-bias={-0.0005}
+        castShadow={false}
       />
 
       {/* Stage, Vehicles & 5 Articulated Patients */}

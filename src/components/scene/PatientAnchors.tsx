@@ -59,7 +59,6 @@ function PatientAnchorMarker({
           {/* Standing torso/legs capsule */}
           <mesh
             position={[0, 0.85, 0]}
-            castShadow
             userData={{ patientId: patient.id }}
           >
             <capsuleGeometry args={[0.24, 1.05, 8, 16]} />
@@ -73,7 +72,6 @@ function PatientAnchorMarker({
           {/* Head sphere */}
           <mesh
             position={[0, 1.62, 0]}
-            castShadow
             userData={{ patientId: patient.id }}
           >
             <sphereGeometry args={[0.14, 14, 14]} />
@@ -93,7 +91,6 @@ function PatientAnchorMarker({
           <mesh
             position={[0, 0.22, 0]}
             rotation={[Math.PI / 2, 0, 0]}
-            castShadow
             userData={{ patientId: patient.id }}
           >
             <capsuleGeometry args={[0.22, 1.05, 8, 16]} />
@@ -107,7 +104,6 @@ function PatientAnchorMarker({
           {/* Head sphere */}
           <mesh
             position={[0, 0.2, -0.78]}
-            castShadow
             userData={{ patientId: patient.id }}
           >
             <sphereGeometry args={[0.14, 14, 14]} />
@@ -127,7 +123,6 @@ function PatientAnchorMarker({
           <mesh
             position={[0, 0.56, -0.08]}
             rotation={[patient.initialPose === 'SEMI_SITTING' ? -0.35 : -0.1, 0, 0]}
-            castShadow
             userData={{ patientId: patient.id }}
           >
             <capsuleGeometry args={[0.23, 0.58, 8, 16]} />
@@ -142,7 +137,6 @@ function PatientAnchorMarker({
           <mesh
             position={[0, 0.18, 0.38]}
             rotation={[Math.PI / 2, 0, 0]}
-            castShadow
             userData={{ patientId: patient.id }}
           >
             <capsuleGeometry args={[0.16, 0.55, 8, 12]} />
@@ -156,7 +150,6 @@ function PatientAnchorMarker({
           {/* Head sphere */}
           <mesh
             position={[0, 1.05, -0.15]}
-            castShadow
             userData={{ patientId: patient.id }}
           >
             <sphereGeometry args={[0.14, 14, 14]} />

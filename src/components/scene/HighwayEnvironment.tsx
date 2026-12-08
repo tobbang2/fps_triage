@@ -27,7 +27,7 @@ function StreetLight({
 
   return (
     <group position={position} rotation={[tiltX, 0, tiltZ]}>
-      <mesh position={[0, 0.2, 0]} receiveShadow>
+      <mesh position={[0, 0.2, 0]}>
         <cylinderGeometry args={[0.22, 0.28, 0.4, 8]} />
         <meshStandardMaterial color="#2a2f3a" roughness={0.8} metalness={0.3} />
       </mesh>
@@ -56,15 +56,7 @@ function StreetLight({
           <meshStandardMaterial color="#1f242e" roughness={0.7} />
         )}
       </mesh>
-      {lit && (
-        <pointLight
-          position={[armDir * 2.15, 7.1, 0]}
-          color="#ffd699"
-          intensity={14}
-          distance={20}
-          decay={2}
-        />
-      )}
+      {/* Emissive streetlight fixture without extra dynamic PointLight overhead */}
     </group>
   );
 }
@@ -72,7 +64,7 @@ function StreetLight({
 function TrafficCone({ position }: { position: [number, number, number] }) {
   return (
     <group position={position}>
-      <mesh position={[0, 0.025, 0]} receiveShadow>
+      <mesh position={[0, 0.025, 0]}>
         <boxGeometry args={[0.34, 0.05, 0.34]} />
         <meshStandardMaterial color="#1a1d24" roughness={0.9} />
       </mesh>
@@ -99,11 +91,11 @@ function MedianSegment({ zStart, zEnd }: { zStart: number; zEnd: number }) {
 
   return (
     <group position={[0, 0, centerZ]}>
-      <mesh position={[0, 0.15, 0]} castShadow receiveShadow>
+      <mesh position={[0, 0.15, 0]}>
         <boxGeometry args={[0.62, 0.3, length]} />
         <meshStandardMaterial color="#4b515c" roughness={0.9} />
       </mesh>
-      <mesh position={[0, 0.575, 0]} castShadow receiveShadow>
+      <mesh position={[0, 0.575, 0]}>
         <boxGeometry args={[0.34, 0.55, length]} />
         <meshStandardMaterial color="#585f6b" roughness={0.88} />
       </mesh>
@@ -174,7 +166,6 @@ export function HighwayEnvironment() {
       <mesh
         rotation={[-Math.PI / 2, 0, 0]}
         position={[0, 0, 0]}
-        receiveShadow
       >
         <planeGeometry args={[TOTAL_ROAD_WIDTH, ROAD_LENGTH]} />
         <meshStandardMaterial
@@ -188,7 +179,6 @@ export function HighwayEnvironment() {
       <mesh
         rotation={[-Math.PI / 2, 0, 0]}
         position={[-halfRoadW - 20, -0.04, 0]}
-        receiveShadow
       >
         <planeGeometry args={[40, ROAD_LENGTH + 40]} />
         <meshStandardMaterial color="#0b0f17" roughness={0.95} />
@@ -196,7 +186,6 @@ export function HighwayEnvironment() {
       <mesh
         rotation={[-Math.PI / 2, 0, 0]}
         position={[halfRoadW + 20, -0.04, 0]}
-        receiveShadow
       >
         <planeGeometry args={[40, ROAD_LENGTH + 40]} />
         <meshStandardMaterial color="#0b0f17" roughness={0.95} />
@@ -251,7 +240,7 @@ export function HighwayEnvironment() {
         const x = side * (halfRoadW + 0.25);
         return (
           <group key={`guardrail-${side}`}>
-            <mesh position={[x, 0.58, 0]} receiveShadow>
+            <mesh position={[x, 0.58, 0]}>
               <boxGeometry args={[0.12, 0.28, ROAD_LENGTH]} />
               <meshStandardMaterial
                 color="#64748b"

@@ -2,10 +2,30 @@ import { Component, ReactNode, Suspense, useEffect, useMemo, useRef } from 'reac
 import { useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
 import { useTriageStore } from '../../store/useTriageStore';
-import { BodyZone, PatientData, TriageTag } from '../../types/triage';
+import { BodyPartKey, BodyZone, PatientData, TriageTag } from '../../types/triage';
+import { registerBodyHitbox, unregisterBodyHitbox } from './hitboxRegistry';
 import { MixamoPatientModel } from './MixamoPatientModel';
+import { SHARED_BLOB_SHADOW_GEO, SHARED_BLOB_SHADOW_MAT } from './sharedResources';
 
 const NO_RAYCAST = () => null;
+
+// Module-level reusable math objects to prevent per-frame GC allocations
+const _rigWorldPosVec = new THREE.Vector3();
+const _rigToCamVec = new THREE.Vector3();
+const _rigPaleColor = new THREE.Color('#f1f5f9');
+const _rigPinkColor = new THREE.Color('#f4a698');
+
+const RIG_BREATH_PUFFS = [
+  { phaseOffset: 0.0, driftX: 0.025 },
+  { phaseOffset: 0.33, driftX: -0.025 },
+  { phaseOffset: 0.66, driftX: 0.02 },
+] as const;
+
+const RIG_SPURT_DROPS = [
+  { phaseOffset: 0.0, spreadX: -0.04, spreadZ: 0.03 },
+  { phaseOffset: 0.33, spreadX: 0.0, spreadZ: -0.03 },
+  { phaseOffset: 0.66, spreadX: 0.04, spreadZ: 0.03 },
+] as const;
 
 const PATIENT_STYLES: Record<
   string,
@@ -58,6 +78,8 @@ const TAG_COLORS: Record<TriageTag, string> = {
 interface HitboxProps {
   patientId: string;
   zone: BodyZone;
+  bodyPartKey: BodyPartKey;
+  bodyPartLabel: string;
   position: [number, number, number];
   size: [number, number, number];
   isHighlighted: boolean;
@@ -66,16 +88,43 @@ interface HitboxProps {
 function ZoneHitbox({
   patientId,
   zone,
+  bodyPartKey,
+  bodyPartLabel,
   position,
   size,
   isHighlighted,
 }: HitboxProps) {
+  const meshRef = useRef<THREE.Mesh>(null);
+
+  useEffect(() => {
+    const mesh = meshRef.current;
+    if (!mesh) return;
+    mesh.userData = {
+      isBodyHitbox: true,
+      patientId,
+      zone,
+      bodyPartKey,
+      bodyPartLabel,
+    };
+    registerBodyHitbox(mesh);
+    return () => {
+      unregisterBodyHitbox(mesh);
+    };
+  }, [patientId, zone, bodyPartKey, bodyPartLabel]);
+
   return (
     <mesh
+      ref={meshRef}
       position={position}
       visible={isHighlighted}
-      userData={{ patientId, zone }}
-      name={`hitbox-${patientId}-${zone}`}
+      userData={{
+        isBodyHitbox: true,
+        patientId,
+        zone,
+        bodyPartKey,
+        bodyPartLabel,
+      }}
+      name={`hitbox-${patientId}-${bodyPartKey}`}
     >
       <boxGeometry args={size} />
       {isHighlighted ? (
@@ -158,11 +207,14 @@ export function ProceduralPatientRig({
 }: PatientRigProps) {
   const isInspecting = useTriageStore((s) => s.isInspecting);
   const inspectedPatientId = useTriageStore((s) => s.inspectedPatientId);
-  const hoveredZone = useTriageStore((s) => s.hoveredZone);
+  const hoveredBodyPart = useTriageStore((s) => s.hoveredBodyPart);
   const actionLogs = useTriageStore((s) => s.actionLogs);
 
   const isThisInspected = isInspecting && inspectedPatientId === patient.id;
-  const activeHoveredZone = isThisInspected ? hoveredZone : null;
+  const activeBodyPartKey =
+    isThisInspected && hoveredBodyPart?.patientId === patient.id
+      ? hoveredBodyPart.bodyPartKey
+      : null;
 
   const style = PATIENT_STYLES[patient.id] ?? PATIENT_STYLES['patient-1'];
   const { vitals, state } = patient;
@@ -194,11 +246,36 @@ export function ProceduralPatientRig({
   const crtAnimTimerRef = useRef(-1);
   const lastLogCountRef = useRef(0);
 
-  const worldPosVec = useMemo(() => new THREE.Vector3(), []);
-  const toCamVec = useMemo(() => new THREE.Vector3(), []);
-  const paleColor = useMemo(() => new THREE.Color('#f1f5f9'), []);
-  const pinkColor = useMemo(() => new THREE.Color('#f4a698'), []);
   const baseSkinColor = useMemo(() => new THREE.Color(style.skin), [style.skin]);
+
+  const particlePool = useMemo(
+    () => ({
+      breathGeo: new THREE.DodecahedronGeometry(0.45, 0),
+      breathMat: new THREE.MeshBasicMaterial({
+        color: '#e2e8f0',
+        transparent: true,
+        opacity: 0.3,
+        depthWrite: false,
+      }),
+      spurtGeo: new THREE.SphereGeometry(1, 6, 6),
+      spurtMat: new THREE.MeshStandardMaterial({
+        color: '#b91c1c',
+        emissive: '#7f1d1d',
+        emissiveIntensity: 0.8,
+        roughness: 0.2,
+      }),
+    }),
+    []
+  );
+
+  useEffect(() => {
+    return () => {
+      particlePool.breathGeo.dispose();
+      particlePool.breathMat.dispose();
+      particlePool.spurtGeo.dispose();
+      particlePool.spurtMat.dispose();
+    };
+  }, [particlePool]);
 
   // Detect newly performed SHOULDER_Q (nod) or ARMS_W (CRT blanching)
   useEffect(() => {
@@ -218,6 +295,11 @@ export function ProceduralPatientRig({
         }
       }
       lastLogCountRef.current = actionLogs.length;
+    } else if (actionLogs.length < lastLogCountRef.current) {
+      lastLogCountRef.current = actionLogs.length;
+      nodTimerRef.current = 0;
+      crtAnimTimerRef.current = -1;
+      bloodRadiusRef.current = 0.32;
     }
   }, [actionLogs, patient.code, vitals.followsCommands]);
 
@@ -288,28 +370,9 @@ export function ProceduralPatientRig({
     }
   }, [patient.initialPose]);
 
-  const breathPuffs = useMemo(
-    () =>
-      Array.from({ length: 4 }, (_, i) => ({
-        phaseOffset: i * 0.25,
-        driftX: (i % 2 === 0 ? 1 : -1) * 0.025,
-      })),
-    []
-  );
-
-  const spurtDrops = useMemo(
-    () =>
-      Array.from({ length: 5 }, (_, i) => ({
-        phaseOffset: i * 0.2,
-        spreadX: (i - 2) * 0.035,
-        spreadZ: (i % 2 === 0 ? 1 : -1) * 0.03,
-      })),
-    []
-  );
-
   useFrame(({ clock, camera }, delta) => {
-    const dt = Math.min(delta, 0.05);
-    const t = clock.elapsedTime;
+    const dt = Number.isFinite(delta) ? Math.min(Math.max(delta, 0), 0.05) : 0;
+    const t = Number.isFinite(clock.elapsedTime) ? clock.elapsedTime : 0;
     const effectiveRR = state.airwayOpened
       ? vitals.breathsPerMinAfterAirway
       : vitals.breathsPerMinInitial;
@@ -334,8 +397,10 @@ export function ProceduralPatientRig({
       if (breathGroupRef.current) {
         breathGroupRef.current.visible = true;
         const exhaleCycle = (t * freqHz) % 1;
-        breathGroupRef.current.children.forEach((child, i) => {
-          const puff = breathPuffs[i];
+        const children = breathGroupRef.current.children;
+        for (let i = 0; i < children.length; i++) {
+          const child = children[i];
+          const puff = RIG_BREATH_PUFFS[i];
           const life = (exhaleCycle + puff.phaseOffset) % 1;
           const isExhale = life < 0.65;
           child.visible = isExhale;
@@ -347,10 +412,11 @@ export function ProceduralPatientRig({
               0.12 + p * 0.32
             );
             child.scale.setScalar(0.03 + p * 0.11);
-            const mat = (child as THREE.Mesh).material as THREE.MeshBasicMaterial;
-            mat.opacity = Math.sin(p * Math.PI) * 0.38;
+            if (i === 0) {
+              particlePool.breathMat.opacity = Math.sin(p * Math.PI) * 0.38;
+            }
           }
-        });
+        }
       }
     } else {
       if (chestMeshRef.current) {
@@ -377,18 +443,20 @@ export function ProceduralPatientRig({
       } else {
         // Conscious patient (P1, P5): convert camera world position into neck parent local frame
         const neckParent = neckRef.current.parent;
-        rootRef.current.getWorldPosition(worldPosVec);
-        const dist = worldPosVec.distanceTo(camera.position);
+        rootRef.current.getWorldPosition(_rigWorldPosVec);
+        const dist = _rigWorldPosVec.distanceTo(camera.position);
         if (dist < 3.0 && neckParent) {
           neckParent.updateWorldMatrix(true, false);
-          toCamVec.copy(camera.position);
-          neckParent.worldToLocal(toCamVec);
-          toCamVec.sub(neckRef.current.position);
-          const rawYaw = Math.atan2(toCamVec.x, toCamVec.z);
-          const horizDist = Math.hypot(toCamVec.x, toCamVec.z);
-          const rawPitch = -Math.atan2(toCamVec.y, Math.max(0.05, horizDist));
-          targetNeckY = THREE.MathUtils.clamp(rawYaw, -0.6, 0.6);
-          targetNeckX = THREE.MathUtils.clamp(rawPitch, -0.35, 0.35);
+          _rigToCamVec.copy(camera.position);
+          neckParent.worldToLocal(_rigToCamVec);
+          _rigToCamVec.sub(neckRef.current.position);
+          const rawYaw = Math.atan2(_rigToCamVec.x, _rigToCamVec.z);
+          const horizDist = Math.hypot(_rigToCamVec.x, _rigToCamVec.z);
+          const rawPitch = -Math.atan2(_rigToCamVec.y, Math.max(0.05, horizDist));
+          if (Number.isFinite(rawYaw) && Number.isFinite(rawPitch)) {
+            targetNeckY = THREE.MathUtils.clamp(rawYaw, -0.6, 0.6);
+            targetNeckX = THREE.MathUtils.clamp(rawPitch, -0.35, 0.35);
+          }
         }
 
         // Nod animation on SHOULDER_Q
@@ -402,16 +470,22 @@ export function ProceduralPatientRig({
         }
       }
 
-      neckRef.current.rotation.x = THREE.MathUtils.lerp(
+      const nextNeckX = THREE.MathUtils.lerp(
         neckRef.current.rotation.x,
         targetNeckX,
         1 - Math.exp(-8 * dt)
       );
-      neckRef.current.rotation.y = THREE.MathUtils.lerp(
+      const nextNeckY = THREE.MathUtils.lerp(
         neckRef.current.rotation.y,
         targetNeckY,
         1 - Math.exp(-7 * dt)
       );
+      if (Number.isFinite(nextNeckX)) {
+        neckRef.current.rotation.x = nextNeckX;
+      }
+      if (Number.isFinite(nextNeckY)) {
+        neckRef.current.rotation.y = nextNeckY;
+      }
     }
 
     // 3. P1 Walking Limp Animation
@@ -473,8 +547,10 @@ export function ProceduralPatientRig({
         bleedSpurtRef.current.visible = !state.tourniquetApplied;
         if (!state.tourniquetApplied) {
           const pulseFreq = 1.85; // ~111 bpm tachycardic arterial pulse
-          bleedSpurtRef.current.children.forEach((child, i) => {
-            const drop = spurtDrops[i];
+          const children = bleedSpurtRef.current.children;
+          for (let i = 0; i < children.length; i++) {
+            const child = children[i];
+            const drop = RIG_SPURT_DROPS[i];
             const life = (t * pulseFreq + drop.phaseOffset) % 1;
             const arcY = Math.sin(life * Math.PI) * 0.22;
             child.position.set(
@@ -483,7 +559,7 @@ export function ProceduralPatientRig({
               drop.spreadZ * life + life * 0.14
             );
             child.scale.setScalar(0.022 * (1 - life * 0.5));
-          });
+          }
         }
       }
     }
@@ -501,10 +577,10 @@ export function ProceduralPatientRig({
       } else {
         const progress = (crtAnimTimerRef.current % cycleDur) / cycleDur;
         if (leftHandMatRef.current) {
-          leftHandMatRef.current.color.lerpColors(paleColor, pinkColor, progress);
+          leftHandMatRef.current.color.lerpColors(_rigPaleColor, _rigPinkColor, progress);
         }
         if (rightHandMatRef.current) {
-          rightHandMatRef.current.color.lerpColors(paleColor, pinkColor, progress);
+          rightHandMatRef.current.color.lerpColors(_rigPaleColor, _rigPinkColor, progress);
         }
       }
     }
@@ -520,6 +596,22 @@ export function ProceduralPatientRig({
 
   return (
     <group ref={rootRef} name={`patient-rig-${patient.id}`}>
+      {/* Shared Ground Blob Shadow */}
+      <mesh
+        geometry={SHARED_BLOB_SHADOW_GEO}
+        material={SHARED_BLOB_SHADOW_MAT}
+        position={[0, 0.012, 0.1]}
+        rotation={[-Math.PI / 2, 0, 0]}
+        scale={
+          patient.initialPose === 'SUPINE'
+            ? [0.42, 0.95, 1]
+            : patient.initialPose === 'WALKING_LIMP'
+              ? [0.44, 0.44, 1]
+              : [0.52, 0.68, 1]
+        }
+        raycast={NO_RAYCAST}
+      />
+
       {/* Articulated 8-Head Human Hierarchy (Pelvis Root) */}
       <group
         ref={pelvisRef}
@@ -527,70 +619,52 @@ export function ProceduralPatientRig({
         rotation={[poseConfig.pelvisRotX, 0, 0]}
       >
         {/* Pelvis / Hips */}
-        <mesh position={[0, 0.02, 0]} castShadow receiveShadow raycast={NO_RAYCAST}>
+        <mesh position={[0, 0.02, 0]} raycast={NO_RAYCAST}>
           <boxGeometry args={[0.32, 0.15, 0.2]} />
           <meshStandardMaterial color={style.pants} roughness={0.85} />
         </mesh>
 
         {/* Abdomen */}
-        <mesh position={[0, 0.16, 0]} castShadow receiveShadow raycast={NO_RAYCAST}>
+        <mesh position={[0, 0.16, 0]} raycast={NO_RAYCAST}>
           <boxGeometry args={[0.3, 0.16, 0.19]} />
           <meshStandardMaterial color={style.jacket} roughness={0.78} />
         </mesh>
-
-        {/* ABDOMEN Hitbox (+8cm padding) */}
-        <ZoneHitbox
-          patientId={patient.id}
-          zone="ABDOMEN"
-          position={[0, 0.12, 0.02]}
-          size={[0.46, 0.26, 0.35]}
-          isHighlighted={activeHoveredZone === 'ABDOMEN'}
-        />
 
         {/* Chest / Torso (animated by respiration) */}
         <mesh
           ref={chestMeshRef}
           position={[0, 0.36, 0]}
-          castShadow
-          receiveShadow
           raycast={NO_RAYCAST}
         >
           <boxGeometry args={[0.36, 0.26, 0.22]} />
           <meshStandardMaterial color={style.jacket} roughness={0.75} />
         </mesh>
 
-        {/* CHEST Hitbox (+8cm padding) */}
+        {/* CHEST Hitbox */}
         <ZoneHitbox
           patientId={patient.id}
           zone="CHEST"
-          position={[0, 0.36, 0.03]}
-          size={[0.5, 0.3, 0.38]}
-          isHighlighted={activeHoveredZone === 'CHEST'}
-        />
-
-        {/* SHOULDER Hitbox (upper shoulder girdle +8cm padding) */}
-        <ZoneHitbox
-          patientId={patient.id}
-          zone="SHOULDER"
-          position={[0, 0.49, 0.02]}
-          size={[0.62, 0.18, 0.36]}
-          isHighlighted={activeHoveredZone === 'SHOULDER'}
+          bodyPartKey="CHEST"
+          bodyPartLabel="가슴"
+          position={[0, 0.32, 0.03]}
+          size={[0.5, 0.42, 0.38]}
+          isHighlighted={activeBodyPartKey === 'CHEST'}
         />
 
         {/* Neck -> Head */}
         <group ref={neckRef} position={[0, 0.51, 0]}>
           {/* Neck cylinder */}
-          <mesh position={[0, 0.045, 0]} castShadow raycast={NO_RAYCAST}>
+          <mesh position={[0, 0.045, 0]} raycast={NO_RAYCAST}>
             <cylinderGeometry args={[0.055, 0.062, 0.09, 10]} />
             <meshStandardMaterial color={style.skin} roughness={0.7} />
           </mesh>
           {/* Head cranium */}
-          <mesh position={[0, 0.16, 0.01]} castShadow raycast={NO_RAYCAST}>
+          <mesh position={[0, 0.16, 0.01]} raycast={NO_RAYCAST}>
             <sphereGeometry args={[0.105, 16, 16]} />
             <meshStandardMaterial color={style.skin} roughness={0.68} />
           </mesh>
           {/* Hair cap */}
-          <mesh position={[0, 0.19, -0.02]} castShadow raycast={NO_RAYCAST}>
+          <mesh position={[0, 0.19, -0.02]} raycast={NO_RAYCAST}>
             <sphereGeometry args={[0.108, 14, 14, 0, Math.PI * 2, 0, Math.PI * 0.58]} />
             <meshStandardMaterial color={style.hair} roughness={0.9} />
           </mesh>
@@ -600,28 +674,27 @@ export function ProceduralPatientRig({
             <meshStandardMaterial color={style.skin} roughness={0.7} />
           </mesh>
 
-          {/* Dawn Breath Vapor Particles (mouth area) */}
+          {/* Dawn Breath Vapor Particles (mouth area, pooled 3 meshes) */}
           <group ref={breathGroupRef} position={[0, 0.11, 0.09]} visible={false}>
-            {breathPuffs.map((_, idx) => (
-              <mesh key={`breath-${idx}`} raycast={NO_RAYCAST}>
-                <dodecahedronGeometry args={[0.45, 1]} />
-                <meshBasicMaterial
-                  color="#e2e8f0"
-                  transparent
-                  opacity={0.3}
-                  depthWrite={false}
-                />
-              </mesh>
+            {RIG_BREATH_PUFFS.map((_, idx) => (
+              <mesh
+                key={`breath-${idx}`}
+                geometry={particlePool.breathGeo}
+                material={particlePool.breathMat}
+                raycast={NO_RAYCAST}
+              />
             ))}
           </group>
 
-          {/* HEAD Hitbox (+8cm padding) */}
+          {/* HEAD Hitbox */}
           <ZoneHitbox
             patientId={patient.id}
             zone="HEAD"
+            bodyPartKey="HEAD"
+            bodyPartLabel="머리"
             position={[0, 0.16, 0.02]}
             size={[0.36, 0.36, 0.36]}
-            isHighlighted={activeHoveredZone === 'HEAD'}
+            isHighlighted={activeBodyPartKey === 'HEAD'}
           />
         </group>
 
@@ -631,7 +704,7 @@ export function ProceduralPatientRig({
           position={[-0.23, 0.44, 0]}
           rotation={[poseConfig.lShoulderX, 0, poseConfig.lShoulderZ]}
         >
-          <mesh position={[0, -0.14, 0]} castShadow raycast={NO_RAYCAST}>
+          <mesh position={[0, -0.14, 0]} raycast={NO_RAYCAST}>
             <capsuleGeometry args={[0.052, 0.2, 6, 10]} />
             <meshStandardMaterial color={style.jacket} roughness={0.78} />
           </mesh>
@@ -640,7 +713,7 @@ export function ProceduralPatientRig({
             position={[0, -0.29, 0]}
             rotation={[poseConfig.lElbowX, 0, 0]}
           >
-            <mesh position={[0, -0.12, 0]} castShadow raycast={NO_RAYCAST}>
+            <mesh position={[0, -0.12, 0]} raycast={NO_RAYCAST}>
               <capsuleGeometry args={[0.044, 0.18, 6, 10]} />
               <meshStandardMaterial color={style.jacket} roughness={0.78} />
             </mesh>
@@ -657,7 +730,7 @@ export function ProceduralPatientRig({
               </mesh>
             )}
             {/* Hand & Fingertips (animated for CRT blanching) */}
-            <mesh position={[0, -0.29, 0]} castShadow raycast={NO_RAYCAST}>
+            <mesh position={[0, -0.29, 0]} raycast={NO_RAYCAST}>
               <boxGeometry args={[0.065, 0.095, 0.035]} />
               <meshStandardMaterial
                 ref={leftHandMatRef}
@@ -666,13 +739,15 @@ export function ProceduralPatientRig({
               />
             </mesh>
           </group>
-          {/* Left ARMS Hitbox (+8cm padding) */}
+          {/* Left Arm Hitbox (~1.2x clearance) */}
           <ZoneHitbox
             patientId={patient.id}
             zone="ARMS"
+            bodyPartKey="LEFT_ARM"
+            bodyPartLabel="왼팔"
             position={[-0.02, -0.28, 0.04]}
-            size={[0.26, 0.62, 0.28]}
-            isHighlighted={activeHoveredZone === 'ARMS'}
+            size={[0.31, 0.64, 0.32]}
+            isHighlighted={activeBodyPartKey === 'LEFT_ARM'}
           />
         </group>
 
@@ -682,7 +757,7 @@ export function ProceduralPatientRig({
           position={[0.23, 0.44, 0]}
           rotation={[poseConfig.rShoulderX, 0, poseConfig.rShoulderZ]}
         >
-          <mesh position={[0, -0.14, 0]} castShadow raycast={NO_RAYCAST}>
+          <mesh position={[0, -0.14, 0]} raycast={NO_RAYCAST}>
             <capsuleGeometry args={[0.052, 0.2, 6, 10]} />
             <meshStandardMaterial color={style.jacket} roughness={0.78} />
           </mesh>
@@ -691,11 +766,11 @@ export function ProceduralPatientRig({
             position={[0, -0.29, 0]}
             rotation={[poseConfig.rElbowX, 0, 0]}
           >
-            <mesh position={[0, -0.12, 0]} castShadow raycast={NO_RAYCAST}>
+            <mesh position={[0, -0.12, 0]} raycast={NO_RAYCAST}>
               <capsuleGeometry args={[0.044, 0.18, 6, 10]} />
               <meshStandardMaterial color={style.jacket} roughness={0.78} />
             </mesh>
-            <mesh position={[0, -0.29, 0]} castShadow raycast={NO_RAYCAST}>
+            <mesh position={[0, -0.29, 0]} raycast={NO_RAYCAST}>
               <boxGeometry args={[0.065, 0.095, 0.035]} />
               <meshStandardMaterial
                 ref={rightHandMatRef}
@@ -704,13 +779,15 @@ export function ProceduralPatientRig({
               />
             </mesh>
           </group>
-          {/* Right ARMS Hitbox (+8cm padding) */}
+          {/* Right Arm Hitbox (~1.2x clearance) */}
           <ZoneHitbox
             patientId={patient.id}
             zone="ARMS"
+            bodyPartKey="RIGHT_ARM"
+            bodyPartLabel="오른팔"
             position={[0.02, -0.28, 0.04]}
-            size={[0.26, 0.62, 0.28]}
-            isHighlighted={activeHoveredZone === 'ARMS'}
+            size={[0.31, 0.64, 0.32]}
+            isHighlighted={activeBodyPartKey === 'RIGHT_ARM'}
           />
         </group>
 
@@ -720,7 +797,7 @@ export function ProceduralPatientRig({
           position={[-0.105, -0.04, 0]}
           rotation={[poseConfig.lHipX, 0, 0.06]}
         >
-          <mesh position={[0, -0.2, 0]} castShadow receiveShadow raycast={NO_RAYCAST}>
+          <mesh position={[0, -0.2, 0]} raycast={NO_RAYCAST}>
             <capsuleGeometry args={[0.078, 0.28, 6, 12]} />
             <meshStandardMaterial color={style.pants} roughness={0.85} />
           </mesh>
@@ -729,12 +806,12 @@ export function ProceduralPatientRig({
             position={[0, -0.42, 0]}
             rotation={[poseConfig.lKneeX, 0, leftCalfFractureZ]}
           >
-            <mesh position={[0, -0.2, 0]} castShadow receiveShadow raycast={NO_RAYCAST}>
+            <mesh position={[0, -0.2, 0]} raycast={NO_RAYCAST}>
               <capsuleGeometry args={[0.062, 0.28, 6, 12]} />
               <meshStandardMaterial color={style.pants} roughness={0.85} />
             </mesh>
             {/* Foot / Shoe */}
-            <mesh position={[0, -0.43, 0.05]} castShadow receiveShadow raycast={NO_RAYCAST}>
+            <mesh position={[0, -0.43, 0.05]} raycast={NO_RAYCAST}>
               <boxGeometry args={[0.1, 0.08, 0.22]} />
               <meshStandardMaterial color={style.shoes} roughness={0.8} />
             </mesh>
@@ -742,11 +819,11 @@ export function ProceduralPatientRig({
             {/* Orange Emergency Leg Splint (mounted on LEGS_E) */}
             {state.splintApplied && (
               <group position={[0, -0.21, 0]}>
-                <mesh position={[-0.075, 0, 0]} castShadow raycast={NO_RAYCAST}>
+                <mesh position={[-0.075, 0, 0]} raycast={NO_RAYCAST}>
                   <boxGeometry args={[0.03, 0.42, 0.11]} />
                   <meshStandardMaterial color="#f97316" roughness={0.45} />
                 </mesh>
-                <mesh position={[0.075, 0, 0]} castShadow raycast={NO_RAYCAST}>
+                <mesh position={[0.075, 0, 0]} raycast={NO_RAYCAST}>
                   <boxGeometry args={[0.03, 0.42, 0.11]} />
                   <meshStandardMaterial color="#f97316" roughness={0.45} />
                 </mesh>
@@ -768,24 +845,21 @@ export function ProceduralPatientRig({
           position={[0.105, -0.04, 0]}
           rotation={[poseConfig.rHipX, 0, -0.06]}
         >
-          <mesh position={[0, -0.2, 0]} castShadow receiveShadow raycast={NO_RAYCAST}>
+          <mesh position={[0, -0.2, 0]} raycast={NO_RAYCAST}>
             <capsuleGeometry args={[0.078, 0.28, 6, 12]} />
             <meshStandardMaterial color={style.pants} roughness={0.85} />
           </mesh>
 
-          {/* P4 Pulsatile Arterial Bleed Spurt (stops when tourniquet applied) */}
+          {/* P4 Pulsatile Arterial Bleed Spurt (stops when tourniquet applied, pooled 3 meshes) */}
           {vitals.hasArterialBleed && (
             <group ref={bleedSpurtRef} position={[0.04, -0.14, 0.07]}>
-              {spurtDrops.map((_, idx) => (
-                <mesh key={`spurt-${idx}`} raycast={NO_RAYCAST}>
-                  <sphereGeometry args={[1, 6, 6]} />
-                  <meshStandardMaterial
-                    color="#b91c1c"
-                    emissive="#7f1d1d"
-                    emissiveIntensity={0.8}
-                    roughness={0.2}
-                  />
-                </mesh>
+              {RIG_SPURT_DROPS.map((_, idx) => (
+                <mesh
+                  key={`spurt-${idx}`}
+                  geometry={particlePool.spurtGeo}
+                  material={particlePool.spurtMat}
+                  raycast={NO_RAYCAST}
+                />
               ))}
             </group>
           )}
@@ -793,7 +867,7 @@ export function ProceduralPatientRig({
           {/* Black & Orange CAT Tourniquet Belt Mesh (mounted on LEGS_Q) */}
           {state.tourniquetApplied && (
             <group position={[0, -0.1, 0]}>
-              <mesh castShadow raycast={NO_RAYCAST}>
+              <mesh raycast={NO_RAYCAST}>
                 <cylinderGeometry args={[0.092, 0.092, 0.065, 16]} />
                 <meshStandardMaterial color="#111827" roughness={0.7} />
               </mesh>
@@ -815,36 +889,58 @@ export function ProceduralPatientRig({
             position={[0, -0.42, 0]}
             rotation={[poseConfig.rKneeX, 0, 0]}
           >
-            <mesh position={[0, -0.2, 0]} castShadow receiveShadow raycast={NO_RAYCAST}>
+            <mesh position={[0, -0.2, 0]} raycast={NO_RAYCAST}>
               <capsuleGeometry args={[0.062, 0.28, 6, 12]} />
               <meshStandardMaterial color={style.pants} roughness={0.85} />
             </mesh>
             {/* Foot / Shoe */}
-            <mesh position={[0, -0.43, 0.05]} castShadow receiveShadow raycast={NO_RAYCAST}>
+            <mesh position={[0, -0.43, 0.05]} raycast={NO_RAYCAST}>
               <boxGeometry args={[0.1, 0.08, 0.22]} />
               <meshStandardMaterial color={style.shoes} roughness={0.8} />
             </mesh>
           </group>
         </group>
 
-        {/* LEGS Combined Hitbox (covers thighs & calves with +8cm padding) */}
+        {/* Left & Right Leg Hitboxes (~1.2x clearance) */}
         <ZoneHitbox
           patientId={patient.id}
           zone="LEGS"
+          bodyPartKey="LEFT_LEG"
+          bodyPartLabel="왼다리"
           position={
             patient.initialPose === 'SITTING'
-              ? [0, -0.14, 0.44]
+              ? [-0.14, -0.14, 0.44]
               : patient.initialPose === 'SEMI_SITTING'
-                ? [0, -0.28, 0.34]
-                : [0, -0.46, 0.04]
+                ? [-0.14, -0.28, 0.34]
+                : [-0.14, -0.46, 0.04]
           }
           size={
             patient.initialPose === 'SITTING' ||
             patient.initialPose === 'SEMI_SITTING'
-              ? [0.56, 0.36, 0.88]
-              : [0.5, 0.88, 0.36]
+              ? [0.28, 0.38, 0.88]
+              : [0.28, 0.88, 0.38]
           }
-          isHighlighted={activeHoveredZone === 'LEGS'}
+          isHighlighted={activeBodyPartKey === 'LEFT_LEG'}
+        />
+        <ZoneHitbox
+          patientId={patient.id}
+          zone="LEGS"
+          bodyPartKey="RIGHT_LEG"
+          bodyPartLabel="오른다리"
+          position={
+            patient.initialPose === 'SITTING'
+              ? [0.14, -0.14, 0.44]
+              : patient.initialPose === 'SEMI_SITTING'
+                ? [0.14, -0.28, 0.34]
+                : [0.14, -0.46, 0.04]
+          }
+          size={
+            patient.initialPose === 'SITTING' ||
+            patient.initialPose === 'SEMI_SITTING'
+              ? [0.28, 0.38, 0.88]
+              : [0.28, 0.88, 0.38]
+          }
+          isHighlighted={activeBodyPartKey === 'RIGHT_LEG'}
         />
       </group>
 

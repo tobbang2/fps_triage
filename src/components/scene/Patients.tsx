@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import { useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
 import { SAFE_ZONE_CENTER } from '../../constants/world';
@@ -15,16 +15,17 @@ const P1_SAFE_ZONE_WAYPOINTS: [number, number, number][] = [
 
 const LIMP_WALK_SPEED = 1.45; // m/s limping speed
 
+// Module-level reusable vectors to avoid per-frame allocations
+const _patientTargetVec = new THREE.Vector3();
+const _patientDirVec = new THREE.Vector3();
+
 function PatientInstance({ patient }: { patient: PatientData }) {
   const groupRef = useRef<THREE.Group>(null);
   const waypointIdxRef = useRef(0);
   const [hasArrived, setHasArrived] = useState(false);
 
-  const targetVec = useMemo(() => new THREE.Vector3(), []);
-  const dirVec = useMemo(() => new THREE.Vector3(), []);
-
   useFrame((_, delta) => {
-    const dt = Math.min(delta, 0.05);
+    const dt = Number.isFinite(delta) ? Math.min(Math.max(delta, 0), 0.05) : 0;
     if (!groupRef.current) return;
 
     if (!patient.vitals.canWalk || !patient.state.isWalkingToSafeZone) {
@@ -49,10 +50,10 @@ function PatientInstance({ patient }: { patient: PatientData }) {
       return;
     }
 
-    targetVec.set(wp[0], 0, wp[2]);
-    dirVec.subVectors(targetVec, groupRef.current.position);
-    dirVec.y = 0;
-    const dist = dirVec.length();
+    _patientTargetVec.set(wp[0], 0, wp[2]);
+    _patientDirVec.subVectors(_patientTargetVec, groupRef.current.position);
+    _patientDirVec.y = 0;
+    const dist = _patientDirVec.length();
 
     if (dist < 0.15) {
       waypointIdxRef.current += 1;
@@ -62,16 +63,23 @@ function PatientInstance({ patient }: { patient: PatientData }) {
       return;
     }
 
-    dirVec.normalize();
+    _patientDirVec.normalize();
     const step = Math.min(dist, LIMP_WALK_SPEED * dt);
-    groupRef.current.position.x += dirVec.x * step;
-    groupRef.current.position.z += dirVec.z * step;
+    const nextX = groupRef.current.position.x + _patientDirVec.x * step;
+    const nextZ = groupRef.current.position.z + _patientDirVec.z * step;
+    if (Number.isFinite(nextX) && Number.isFinite(nextZ)) {
+      groupRef.current.position.x = nextX;
+      groupRef.current.position.z = nextZ;
+    }
 
-    const targetYaw = Math.atan2(dirVec.x, dirVec.z);
+    const targetYaw = Math.atan2(_patientDirVec.x, _patientDirVec.z);
     let diff = targetYaw - groupRef.current.rotation.y;
     while (diff > Math.PI) diff -= Math.PI * 2;
     while (diff < -Math.PI) diff += Math.PI * 2;
-    groupRef.current.rotation.y += diff * Math.min(1, dt * 6);
+    const nextYaw = groupRef.current.rotation.y + diff * Math.min(1, dt * 6);
+    if (Number.isFinite(nextYaw)) {
+      groupRef.current.rotation.y = nextYaw;
+    }
   });
 
   return (

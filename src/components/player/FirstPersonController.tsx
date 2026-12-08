@@ -15,12 +15,21 @@ import {
   WALK_SPEED,
 } from '../../constants/world';
 import { useTriageStore } from '../../store/useTriageStore';
-import { ActionKey, BodyZone, TriageTag } from '../../types/triage';
+import {
+  ActionKey,
+  BodyPartKey,
+  BodyZone,
+  TriageTag,
+} from '../../types/triage';
+import { getBodyHitboxMeshes } from '../scene/hitboxRegistry';
 
 const FOV_NORMAL = 72;
-const FOV_INSPECT = 34;
+const FOV_INSPECT = 35;
+const FOV_MIN = 22;
+const FOV_WHEEL_STEP = 6;
 const MOUSE_SENSITIVITY = 0.0022;
 const INSPECT_RANGE_M = 3.5;
+const RAYCAST_INTERVAL_SEC = 0.05; // 20fps throttled hitbox raycasting
 const ADS_WALK_SPEED = 1.2;
 const ADS_SNAP_NDC_RADIUS = 0.45;
 const MEDIAN_HALF_WIDTH = 0.31;
@@ -32,13 +41,20 @@ const HEADLAMP_ANGLE_ADS = 0.32;
 const HEADLAMP_INTENSITY_NORMAL = 1.5;
 const HEADLAMP_INTENSITY_ADS = 5.8;
 const HEADLAMP_PENUMBRA = 0.8;
-const HEADLAMP_DISTANCE = 24;
+const HEADLAMP_DISTANCE = 18;
 const HEADLAMP_DECAY = 1.0;
 
 const SPAWN_POS: [number, number, number] = [-0.8, STANDING_EYE_HEIGHT, -11.5];
 const SPAWN_YAW = Math.PI; // Face +Z directly toward the crash scene
 
-const CENTER_NDC = new THREE.Vector2(0, 0);
+// Module-level reusable math objects, raycaster & hits buffer (zero per-frame GC allocations)
+const _fpcCenterNdc = new THREE.Vector2(0, 0);
+const _fpcRaycaster = new THREE.Raycaster();
+const _fpcPatientWorldPos = new THREE.Vector3();
+const _fpcProjectedVec = new THREE.Vector3();
+const _fpcBestTargetPos = new THREE.Vector3();
+const _fpcHeadlampDir = new THREE.Vector3();
+const _fpcRaycastHits: THREE.Intersection[] = [];
 
 const ACTION_KEY_MAP: Record<string, ActionKey> = {
   KeyQ: 'Q',
@@ -104,17 +120,6 @@ function collidesAt(x: number, z: number, radius = PLAYER_RADIUS): boolean {
   return false;
 }
 
-function findPatientIdFromObject(obj: THREE.Object3D | null): string | null {
-  let curr: THREE.Object3D | null = obj;
-  while (curr) {
-    if (curr.userData && typeof curr.userData.patientId === 'string') {
-      return curr.userData.patientId;
-    }
-    curr = curr.parent;
-  }
-  return null;
-}
-
 export function FirstPersonController() {
   const { camera, gl, scene } = useThree();
   const phase = useTriageStore((s) => s.phase);
@@ -128,16 +133,13 @@ export function FirstPersonController() {
 
   // One-shot smooth alignment target when entering ADS near a patient
   const snapTargetRef = useRef<SnapTarget | null>(null);
-
-  // Reusable math objects
-  const raycasterRef = useRef(new THREE.Raycaster());
-  const patientWorldPosRef = useRef(new THREE.Vector3());
-  const projectedVecRef = useRef(new THREE.Vector3());
+  const targetFovRef = useRef(FOV_NORMAL);
+  const isRightMouseDownRef = useRef(false);
+  const raycastTimerRef = useRef(RAYCAST_INTERVAL_SEC);
 
   // Headlamp SpotLight + world target Object3D
   const headlampRef = useRef<THREE.SpotLight>(null);
   const headlampTarget = useMemo(() => new THREE.Object3D(), []);
-  const headlampDirRef = useRef(new THREE.Vector3());
 
   useEffect(() => {
     if (headlampRef.current) {
@@ -154,8 +156,11 @@ export function FirstPersonController() {
       bobTimerRef.current = 0;
       bobOffsetRef.current = 0;
       snapTargetRef.current = null;
+      targetFovRef.current = FOV_NORMAL;
+      isRightMouseDownRef.current = false;
       keysRef.current = {};
       lastMouseRef.current = null;
+      useTriageStore.getState().setZoomMultiplier(1);
 
       if (camera instanceof THREE.PerspectiveCamera) {
         camera.fov = FOV_NORMAL;
@@ -169,10 +174,14 @@ export function FirstPersonController() {
           // Ignore exitPointerLock errors in restricted environments
         }
       }
-      useTriageStore.getState().setPointerLocked(false);
+      const store = useTriageStore.getState();
+      store.setPointerLocked(false);
+      store.setZoomMultiplier(1);
       keysRef.current = {};
       lastMouseRef.current = null;
       snapTargetRef.current = null;
+      targetFovRef.current = FOV_NORMAL;
+      isRightMouseDownRef.current = false;
     }
   }, [camera, phase]);
 
@@ -181,10 +190,17 @@ export function FirstPersonController() {
 
     const handlePointerLockChange = () => {
       const locked = document.pointerLockElement === domElement;
-      useTriageStore.getState().setPointerLocked(locked);
+      const store = useTriageStore.getState();
+      store.setPointerLocked(locked);
       if (!locked) {
         keysRef.current = {};
         lastMouseRef.current = null;
+        if (isRightMouseDownRef.current || store.isInspecting) {
+          isRightMouseDownRef.current = false;
+          snapTargetRef.current = null;
+          targetFovRef.current = FOV_NORMAL;
+          store.exitInspection();
+        }
       }
     };
 
@@ -248,16 +264,16 @@ export function FirstPersonController() {
       const store = useTriageStore.getState();
       let bestId: string | null = null;
       let bestNdcDist = ADS_SNAP_NDC_RADIUS;
-      let bestTargetPos: THREE.Vector3 | null = null;
+      let hasBestTarget = false;
 
       camera.updateMatrixWorld();
 
       for (const patient of store.patients) {
         const entity = scene.getObjectByName(`patient-entity-${patient.id}`);
         if (entity) {
-          entity.getWorldPosition(patientWorldPosRef.current);
+          entity.getWorldPosition(_fpcPatientWorldPos);
         } else {
-          patientWorldPosRef.current.set(
+          _fpcPatientWorldPos.set(
             patient.position[0],
             patient.position[1],
             patient.position[2]
@@ -270,33 +286,31 @@ export function FirstPersonController() {
             : patient.initialPose === 'SUPINE'
               ? 0.22
               : 0.48;
-        patientWorldPosRef.current.y = centerY;
+        _fpcPatientWorldPos.y = centerY;
 
-        const dist = camera.position.distanceTo(patientWorldPosRef.current);
+        const dist = camera.position.distanceTo(_fpcPatientWorldPos);
         if (dist > INSPECT_RANGE_M) continue;
 
-        projectedVecRef.current.copy(patientWorldPosRef.current).project(camera);
+        _fpcProjectedVec.copy(_fpcPatientWorldPos).project(camera);
         // Must be in front of camera
-        if (projectedVecRef.current.z < -1 || projectedVecRef.current.z > 1) {
+        if (_fpcProjectedVec.z < -1 || _fpcProjectedVec.z > 1) {
           continue;
         }
 
-        const ndcDist = Math.hypot(
-          projectedVecRef.current.x,
-          projectedVecRef.current.y
-        );
+        const ndcDist = Math.hypot(_fpcProjectedVec.x, _fpcProjectedVec.y);
         if (ndcDist <= bestNdcDist) {
           bestNdcDist = ndcDist;
           bestId = patient.id;
-          bestTargetPos = patientWorldPosRef.current.clone();
+          _fpcBestTargetPos.copy(_fpcPatientWorldPos);
+          hasBestTarget = true;
         }
       }
 
-      if (!bestId || !bestTargetPos) return null;
+      if (!bestId || !hasBestTarget) return null;
 
-      const dx = bestTargetPos.x - camera.position.x;
-      const dy = bestTargetPos.y - camera.position.y;
-      const dz = bestTargetPos.z - camera.position.z;
+      const dx = _fpcBestTargetPos.x - camera.position.x;
+      const dy = _fpcBestTargetPos.y - camera.position.y;
+      const dz = _fpcBestTargetPos.z - camera.position.z;
       const horizDist = Math.hypot(dx, dz);
 
       const yaw = Math.atan2(-dx, -dz);
@@ -323,6 +337,8 @@ export function FirstPersonController() {
       if (e.button === 0) {
         if (store.isInspecting && store.inspectedPatientId) {
           snapTargetRef.current = null;
+          isRightMouseDownRef.current = false;
+          targetFovRef.current = FOV_NORMAL;
           store.assignTriageTag(store.inspectedPatientId, store.selectedTag);
         } else if (!store.isInspecting && store.hoveredPatientId) {
           store.assignTriageTag(store.hoveredPatientId, store.selectedTag);
@@ -332,6 +348,10 @@ export function FirstPersonController() {
 
       if (e.button !== 2) return;
       e.preventDefault();
+
+      isRightMouseDownRef.current = true;
+      targetFovRef.current = FOV_INSPECT;
+      raycastTimerRef.current = RAYCAST_INTERVAL_SEC;
 
       if (!store.isInspecting) {
         const snap = findSnapPatient();
@@ -346,8 +366,45 @@ export function FirstPersonController() {
           snapTargetRef.current = null;
           store.enterInspection(null);
         }
-      } else {
+      }
+    };
+
+    const handleMouseUp = (e: MouseEvent) => {
+      if (e.button !== 2) return;
+      const store = useTriageStore.getState();
+      if (!isRightMouseDownRef.current && !store.isInspecting) return;
+
+      isRightMouseDownRef.current = false;
+      snapTargetRef.current = null;
+      targetFovRef.current = FOV_NORMAL;
+
+      if (store.isInspecting) {
+        store.exitInspection();
+      }
+    };
+
+    const handleWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const store = useTriageStore.getState();
+      if (store.phase !== 'PLAYING' || !store.isPointerLocked) return;
+      if (e.deltaY === 0) return;
+
+      const delta = e.deltaY < 0 ? -FOV_WHEEL_STEP : FOV_WHEEL_STEP;
+      targetFovRef.current = clamp(
+        targetFovRef.current + delta,
+        FOV_MIN,
+        FOV_NORMAL
+      );
+    };
+
+    const handleWindowBlur = () => {
+      keysRef.current = {};
+      lastMouseRef.current = null;
+      const store = useTriageStore.getState();
+      if (isRightMouseDownRef.current || store.isInspecting) {
+        isRightMouseDownRef.current = false;
         snapTargetRef.current = null;
+        targetFovRef.current = FOV_NORMAL;
         store.exitInspection();
       }
     };
@@ -377,12 +434,16 @@ export function FirstPersonController() {
         camera instanceof THREE.PerspectiveCamera ? camera.fov : FOV_NORMAL;
       const sensitivity = MOUSE_SENSITIVITY * (currentFov / FOV_NORMAL);
 
-      eulerRef.current.y -= dx * sensitivity;
-      eulerRef.current.x = clamp(
+      const nextYaw = eulerRef.current.y - dx * sensitivity;
+      const nextPitch = clamp(
         eulerRef.current.x - dy * sensitivity,
         -Math.PI / 2 + 0.08,
         Math.PI / 2 - 0.08
       );
+      if (Number.isFinite(nextYaw) && Number.isFinite(nextPitch)) {
+        eulerRef.current.y = nextYaw;
+        eulerRef.current.x = nextPitch;
+      }
     };
 
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -476,26 +537,35 @@ export function FirstPersonController() {
 
     document.addEventListener('pointerlockchange', handlePointerLockChange);
     domElement.addEventListener('click', handleCanvasClick);
+    domElement.addEventListener('wheel', handleWheel, { passive: false });
     window.addEventListener('contextmenu', handleContextMenu);
     window.addEventListener('mousedown', handleMouseDown);
+    window.addEventListener('mouseup', handleMouseUp);
     window.addEventListener('mousemove', handleMouseMove);
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('keyup', handleKeyUp);
+    window.addEventListener('blur', handleWindowBlur);
 
     return () => {
       document.removeEventListener('pointerlockchange', handlePointerLockChange);
       domElement.removeEventListener('click', handleCanvasClick);
+      domElement.removeEventListener('wheel', handleWheel);
       window.removeEventListener('contextmenu', handleContextMenu);
       window.removeEventListener('mousedown', handleMouseDown);
+      window.removeEventListener('mouseup', handleMouseUp);
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
+      window.removeEventListener('blur', handleWindowBlur);
     };
   }, [camera, gl, scene]);
 
   useFrame((_, delta) => {
-    const dt = Math.min(delta, 0.05);
+    const dt = Number.isFinite(delta) ? Math.min(Math.max(delta, 0), 0.05) : 0;
     const store = useTriageStore.getState();
+
+    // Pause simulation while WebGL context is recovering
+    if (store.isWebglContextLost) return;
 
     // 0. Advance mission countdown timer when actively playing and pointer-locked
     if (store.phase === 'PLAYING' && store.isPointerLocked) {
@@ -512,12 +582,22 @@ export function FirstPersonController() {
       const yawDiff = shortestAngleDiff(snap.yaw, eulerRef.current.y);
       const pitchDiff = snap.pitch - eulerRef.current.x;
 
-      eulerRef.current.y += yawDiff * alpha;
-      eulerRef.current.x = clamp(
-        eulerRef.current.x + pitchDiff * alpha,
-        -Math.PI / 2 + 0.08,
-        Math.PI / 2 - 0.08
-      );
+      if (
+        Number.isFinite(alpha) &&
+        Number.isFinite(yawDiff) &&
+        Number.isFinite(pitchDiff)
+      ) {
+        const nextYaw = eulerRef.current.y + yawDiff * alpha;
+        const nextPitch = clamp(
+          eulerRef.current.x + pitchDiff * alpha,
+          -Math.PI / 2 + 0.08,
+          Math.PI / 2 - 0.08
+        );
+        if (Number.isFinite(nextYaw) && Number.isFinite(nextPitch)) {
+          eulerRef.current.y = nextYaw;
+          eulerRef.current.x = nextPitch;
+        }
+      }
       snap.timeRemaining -= dt;
 
       if (
@@ -528,18 +608,40 @@ export function FirstPersonController() {
       }
     }
 
-    // 2. Apply free FPS camera rotation
-    camera.quaternion.setFromEuler(eulerRef.current);
+    // 2. Apply free FPS camera rotation (with NaN guard)
+    if (
+      Number.isFinite(eulerRef.current.x) &&
+      Number.isFinite(eulerRef.current.y) &&
+      Number.isFinite(eulerRef.current.z)
+    ) {
+      camera.quaternion.setFromEuler(eulerRef.current);
+    } else {
+      eulerRef.current.set(-0.04, SPAWN_YAW, 0, 'YXZ');
+      camera.quaternion.setFromEuler(eulerRef.current);
+    }
 
-    // 3. Smooth FOV interpolation (72 <-> 34)
-    const targetFov = store.isInspecting ? FOV_INSPECT : FOV_NORMAL;
-    if (perspCam && Math.abs(perspCam.fov - targetFov) > 0.02) {
-      perspCam.fov = THREE.MathUtils.lerp(
-        perspCam.fov,
-        targetFov,
-        1 - Math.exp(-12 * dt)
-      );
-      perspCam.updateProjectionMatrix();
+    // 3. Smooth FOV interpolation (FOV_MIN..FOV_NORMAL) for both ADS and wheel zoom
+    const targetFov = targetFovRef.current;
+    if (perspCam && Math.abs(perspCam.fov - targetFov) > 0.005) {
+      const fovDiff = Math.abs(perspCam.fov - targetFov);
+      const nextFov =
+        fovDiff < 0.02
+          ? targetFov
+          : THREE.MathUtils.lerp(
+              perspCam.fov,
+              targetFov,
+              1 - Math.exp(-12 * dt)
+            );
+      if (Number.isFinite(nextFov)) {
+        perspCam.fov = nextFov;
+        perspCam.updateProjectionMatrix();
+      }
+    }
+
+    const currentFov = perspCam ? perspCam.fov : FOV_NORMAL;
+    const roundedZoom = Math.round((FOV_NORMAL / currentFov) * 10) / 10;
+    if (Number.isFinite(roundedZoom) && roundedZoom !== store.zoomMultiplier) {
+      store.setZoomMultiplier(roundedZoom);
     }
 
     // 4. WASD movement (normal speed or 1.2m/s tactical ADS walk)
@@ -581,12 +683,12 @@ export function FirstPersonController() {
       const dz = (fwdZ * normFwd + rightZ * normRight) * speed * dt;
 
       const nextX = camera.position.x + dx;
-      if (!collidesAt(nextX, camera.position.z)) {
+      if (Number.isFinite(nextX) && !collidesAt(nextX, camera.position.z)) {
         camera.position.x = nextX;
       }
 
       const nextZ = camera.position.z + dz;
-      if (!collidesAt(camera.position.x, nextZ)) {
+      if (Number.isFinite(nextZ) && !collidesAt(camera.position.x, nextZ)) {
         camera.position.z = nextZ;
       }
     }
@@ -595,11 +697,14 @@ export function FirstPersonController() {
     const targetEyeY = store.isCrouching
       ? CROUCH_EYE_HEIGHT
       : STANDING_EYE_HEIGHT;
-    currentEyeYRef.current = THREE.MathUtils.lerp(
+    const nextEyeY = THREE.MathUtils.lerp(
       currentEyeYRef.current,
       targetEyeY,
       1 - Math.exp(-10 * dt)
     );
+    if (Number.isFinite(nextEyeY)) {
+      currentEyeYRef.current = nextEyeY;
+    }
 
     if (isMoving) {
       const bobFreq = store.isInspecting
@@ -617,109 +722,181 @@ export function FirstPersonController() {
             ? 0.048
             : 0.03;
       bobTimerRef.current += dt * bobFreq;
-      bobOffsetRef.current = THREE.MathUtils.lerp(
+      const nextBob = THREE.MathUtils.lerp(
         bobOffsetRef.current,
         Math.sin(bobTimerRef.current) * bobAmp,
         1 - Math.exp(-12 * dt)
       );
+      if (Number.isFinite(nextBob)) {
+        bobOffsetRef.current = nextBob;
+      }
     } else {
-      bobOffsetRef.current = THREE.MathUtils.lerp(
+      const nextBob = THREE.MathUtils.lerp(
         bobOffsetRef.current,
         0,
         1 - Math.exp(-14 * dt)
       );
+      if (Number.isFinite(nextBob)) {
+        bobOffsetRef.current = nextBob;
+      }
     }
 
-    camera.position.y = currentEyeYRef.current + bobOffsetRef.current;
+    const finalCamY = currentEyeYRef.current + bobOffsetRef.current;
+    if (Number.isFinite(finalCamY)) {
+      camera.position.y = finalCamY;
+    }
 
     // 5.5 Update rescuer headlamp position, world direction target, and ADS beam lerp
     if (headlampRef.current) {
-      headlampRef.current.position.set(
-        camera.position.x,
-        camera.position.y + 0.05,
-        camera.position.z
-      );
-      camera.getWorldDirection(headlampDirRef.current);
-      headlampTarget.position
-        .copy(camera.position)
-        .addScaledVector(headlampDirRef.current, 10);
-      headlampTarget.updateMatrixWorld();
+      if (
+        Number.isFinite(camera.position.x) &&
+        Number.isFinite(camera.position.y) &&
+        Number.isFinite(camera.position.z)
+      ) {
+        headlampRef.current.position.set(
+          camera.position.x,
+          camera.position.y + 0.05,
+          camera.position.z
+        );
+        camera.getWorldDirection(_fpcHeadlampDir);
+        if (
+          Number.isFinite(_fpcHeadlampDir.x) &&
+          Number.isFinite(_fpcHeadlampDir.y) &&
+          Number.isFinite(_fpcHeadlampDir.z)
+        ) {
+          headlampTarget.position
+            .copy(camera.position)
+            .addScaledVector(_fpcHeadlampDir, 10);
+          headlampTarget.updateMatrixWorld();
+        }
+      }
 
-      const targetAngle = store.isInspecting
-        ? HEADLAMP_ANGLE_ADS
-        : HEADLAMP_ANGLE_NORMAL;
+      const zoomProgress = clamp(
+        (FOV_NORMAL - currentFov) / (FOV_NORMAL - FOV_INSPECT),
+        0,
+        (FOV_NORMAL - FOV_MIN) / (FOV_NORMAL - FOV_INSPECT)
+      );
+      const targetAngle = clamp(
+        THREE.MathUtils.lerp(
+          HEADLAMP_ANGLE_NORMAL,
+          HEADLAMP_ANGLE_ADS,
+          zoomProgress
+        ),
+        0.18,
+        HEADLAMP_ANGLE_NORMAL
+      );
       const targetIntensity = !store.isHeadlampOn
         ? 0
-        : store.isInspecting
-          ? HEADLAMP_INTENSITY_ADS
-          : HEADLAMP_INTENSITY_NORMAL;
+        : clamp(
+            THREE.MathUtils.lerp(
+              HEADLAMP_INTENSITY_NORMAL,
+              HEADLAMP_INTENSITY_ADS,
+              zoomProgress
+            ),
+            HEADLAMP_INTENSITY_NORMAL,
+            7.5
+          );
 
       const beamAlpha = 1 - Math.exp(-10 * dt);
-      headlampRef.current.angle = THREE.MathUtils.lerp(
+      const nextAngle = THREE.MathUtils.lerp(
         headlampRef.current.angle,
         targetAngle,
         beamAlpha
       );
-      headlampRef.current.intensity = THREE.MathUtils.lerp(
+      const nextIntensity = THREE.MathUtils.lerp(
         headlampRef.current.intensity,
         targetIntensity,
         beamAlpha
       );
+      if (Number.isFinite(nextAngle)) {
+        headlampRef.current.angle = nextAngle;
+      }
+      if (Number.isFinite(nextIntensity)) {
+        headlampRef.current.intensity = nextIntensity;
+      }
     }
 
-    // 6. Always raycast from screen center (0, 0) within 3.5m
-    const patientsGroup = scene.getObjectByName('patients-group');
-    if (patientsGroup) {
-      patientsGroup.updateMatrixWorld(true);
-      const raycaster = raycasterRef.current;
-      raycaster.setFromCamera(CENTER_NDC, camera);
-      raycaster.near = 0.05;
-      raycaster.far = INSPECT_RANGE_M;
+    // 6. Lightweight 6-part body hitbox raycasting (throttled to ~20fps, never SkinnedMesh)
+    if (store.phase !== 'PLAYING' || !store.isPointerLocked) {
+      if (store.hoveredBodyPart !== null) store.setHoveredBodyPart(null);
+      if (store.hoveredZone !== null) store.setHoveredZone(null);
+      if (store.hoveredPatientId !== null) store.setHoveredPatientId(null);
+      return;
+    }
 
-      const hits = raycaster.intersectObjects(patientsGroup.children, true);
+    raycastTimerRef.current += dt;
+    if (raycastTimerRef.current >= RAYCAST_INTERVAL_SEC) {
+      raycastTimerRef.current = 0;
 
-      if (store.isInspecting) {
-        let detectedZone: BodyZone | null = null;
-        let detectedPatientId: string | null = null;
-        let fallbackPatientId: string | null = null;
+      const hitboxMeshes = getBodyHitboxMeshes();
+      const patientsGroup = scene.getObjectByName('patients-group');
+      let hitPatientId: string | null = null;
+      let hitZone: BodyZone | null = null;
+      let hitBodyPartKey: BodyPartKey | null = null;
+      let hitBodyPartLabel: string | null = null;
+
+      if (hitboxMeshes.length > 0) {
+        patientsGroup?.updateMatrixWorld(true);
+        _fpcRaycaster.setFromCamera(_fpcCenterNdc, camera);
+        _fpcRaycaster.near = 0.05;
+        _fpcRaycaster.far = INSPECT_RANGE_M;
+
+        _fpcRaycastHits.length = 0;
+        const hits = _fpcRaycaster.intersectObjects(
+          hitboxMeshes,
+          false,
+          _fpcRaycastHits
+        );
 
         for (let i = 0; i < hits.length; i++) {
-          const obj = hits[i].object;
-          const pid = findPatientIdFromObject(obj);
-          if (!fallbackPatientId && pid) {
-            fallbackPatientId = pid;
-          }
-          const z = obj.userData?.zone as BodyZone | undefined;
-          if (z && pid) {
-            detectedZone = z;
-            detectedPatientId = pid;
+          const ud = hits[i].object.userData;
+          if (
+            ud &&
+            ud.isBodyHitbox === true &&
+            typeof ud.patientId === 'string' &&
+            typeof ud.zone === 'string' &&
+            typeof ud.bodyPartKey === 'string' &&
+            typeof ud.bodyPartLabel === 'string'
+          ) {
+            hitPatientId = ud.patientId;
+            hitZone = ud.zone as BodyZone;
+            hitBodyPartKey = ud.bodyPartKey as BodyPartKey;
+            hitBodyPartLabel = ud.bodyPartLabel;
             break;
           }
-        }
-
-        const syncedPatientId = detectedPatientId ?? fallbackPatientId;
-        if (syncedPatientId && syncedPatientId !== store.inspectedPatientId) {
-          store.setInspectedPatientId(syncedPatientId);
-        }
-
-        if (detectedZone !== store.hoveredZone) {
-          store.setHoveredZone(detectedZone);
-        }
-      } else {
-        let detectedId: string | null = null;
-        for (let i = 0; i < hits.length; i++) {
-          const pid = findPatientIdFromObject(hits[i].object);
-          if (pid) {
-            detectedId = pid;
-            break;
-          }
-        }
-        if (detectedId !== store.hoveredPatientId) {
-          store.setHoveredPatientId(detectedId);
         }
       }
-    } else if (store.isInspecting && store.hoveredZone !== null) {
-      store.setHoveredZone(null);
+
+      const prevPart = store.hoveredBodyPart;
+      if (hitPatientId && hitZone && hitBodyPartKey && hitBodyPartLabel) {
+        if (
+          !prevPart ||
+          prevPart.patientId !== hitPatientId ||
+          prevPart.bodyPartKey !== hitBodyPartKey ||
+          prevPart.zone !== hitZone
+        ) {
+          store.setHoveredBodyPart({
+            patientId: hitPatientId,
+            zone: hitZone,
+            bodyPartKey: hitBodyPartKey,
+            bodyPartLabel: hitBodyPartLabel,
+          });
+        }
+      } else if (prevPart !== null) {
+        store.setHoveredBodyPart(null);
+      }
+
+      if (hitZone !== store.hoveredZone) {
+        store.setHoveredZone(hitZone);
+      }
+
+      if (store.isInspecting) {
+        if (hitPatientId && hitPatientId !== store.inspectedPatientId) {
+          store.setInspectedPatientId(hitPatientId);
+        }
+      } else if (hitPatientId !== store.hoveredPatientId) {
+        store.setHoveredPatientId(hitPatientId);
+      }
     }
   });
 

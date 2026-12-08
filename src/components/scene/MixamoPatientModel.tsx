@@ -2,15 +2,24 @@ import { useEffect, useMemo, useRef } from 'react';
 import { useGLTF } from '@react-three/drei';
 import { createPortal, useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
 import { useTriageStore } from '../../store/useTriageStore';
 import {
+  BodyPartKey,
   BodyZone,
   PatientBoneKey,
   PatientData,
   PatientWound,
   TriageTag,
 } from '../../types/triage';
+import { registerBodyHitbox, unregisterBodyHitbox } from './hitboxRegistry';
+import {
+  SHARED_BLOB_SHADOW_GEO,
+  SHARED_BLOB_SHADOW_MAT,
+  disposeObject3DResources,
+  stripHeavyPbrMaps,
+} from './sharedResources';
 
 const NO_RAYCAST = () => null;
 const TARGET_HUMAN_HEIGHT_M = 1.73;
@@ -22,9 +31,67 @@ const MODEL_PATHS = {
   walking: `${MODEL_BASE}/walking.glb`,
 } as const;
 
-useGLTF.preload(MODEL_PATHS.lying);
+// Preload ONLY the single base skin model (lying/walking are clip-only and disposed immediately)
 useGLTF.preload(MODEL_PATHS.sitting);
-useGLTF.preload(MODEL_PATHS.walking);
+
+interface ExtractedClipBundle {
+  lyingClip: THREE.AnimationClip | null;
+  lyingRootScale: number;
+  walkingClip: THREE.AnimationClip | null;
+  walkingRootScale: number;
+}
+
+let cachedExtraClips: ExtractedClipBundle | null = null;
+let extraClipsPromise: Promise<ExtractedClipBundle> | null = null;
+const sanitizedBaseScenes = new WeakSet<THREE.Object3D>();
+
+async function loadClipOnlyFromGlb(
+  loader: GLTFLoader,
+  url: string,
+  preferredName: string
+): Promise<{ clip: THREE.AnimationClip | null; rootScale: number }> {
+  const gltf = await loader.loadAsync(url);
+  const rootObj = gltf.scene.getObjectByName('MixamoCharacterRoot');
+  const rootScale = rootObj ? rootObj.scale.x || 1 : 1;
+  const rawClip =
+    gltf.animations.find((a) => a.name === preferredName) ??
+    gltf.animations[0] ??
+    null;
+  const clip = rawClip ? rawClip.clone() : null;
+
+  // Immediately free every mesh geometry, material, and texture from memory/VRAM
+  disposeObject3DResources(gltf.scene, {
+    disposeGeometries: true,
+    disposeMaterials: true,
+    disposeTextures: true,
+  });
+  gltf.scene.clear();
+  gltf.animations.length = 0;
+
+  return { clip, rootScale };
+}
+
+function useExtraAnimationClips(): ExtractedClipBundle {
+  if (cachedExtraClips) return cachedExtraClips;
+
+  if (!extraClipsPromise) {
+    const loader = new GLTFLoader();
+    extraClipsPromise = Promise.all([
+      loadClipOnlyFromGlb(loader, MODEL_PATHS.lying, 'lying'),
+      loadClipOnlyFromGlb(loader, MODEL_PATHS.walking, 'walking'),
+    ]).then(([lyingRes, walkingRes]) => {
+      cachedExtraClips = {
+        lyingClip: lyingRes.clip,
+        lyingRootScale: lyingRes.rootScale,
+        walkingClip: walkingRes.clip,
+        walkingRootScale: walkingRes.rootScale,
+      };
+      return cachedExtraClips;
+    });
+  }
+
+  throw extraClipsPromise;
+}
 
 const TAG_COLORS: Record<TriageTag, string> = {
   RED: '#ef4444',
@@ -129,6 +196,39 @@ const CRT_PERFUSED_DELAYED_COLOR = new THREE.Color('#e2b8be');
 
 const ALERT_LOOK_RANGE_M = 4.0;
 
+// Module-level reusable math objects to prevent per-frame GC allocations in useFrame
+const _scratchEuler = new THREE.Euler(0, 0, 0, 'YXZ');
+const _scratchQuat = new THREE.Quaternion();
+const _scratchLocalCam = new THREE.Vector3();
+const _scratchLocalDir = new THREE.Vector3();
+const _scratchHeadPos = new THREE.Vector3();
+const _scratchTargetSkin = new THREE.Color();
+const _scratchTargetEmissive = new THREE.Color();
+const _tmpWorldScale = new THREE.Vector3();
+const _tmpBox3 = new THREE.Box3();
+
+function isFiniteQuat(q: THREE.Quaternion): boolean {
+  return (
+    Number.isFinite(q.x) &&
+    Number.isFinite(q.y) &&
+    Number.isFinite(q.z) &&
+    Number.isFinite(q.w)
+  );
+}
+
+const BREATH_PUFFS = [
+  { phaseOffset: 0.0, driftX: 0.025 },
+  { phaseOffset: 0.33, driftX: -0.025 },
+  { phaseOffset: 0.66, driftX: 0.018 },
+] as const;
+
+const MAX_WOUND_DROPLETS = 3;
+const WOUND_DROP_CONFIGS = Array.from({ length: MAX_WOUND_DROPLETS }, (_, i) => ({
+  phaseOffset: i / MAX_WOUND_DROPLETS,
+  spreadX: (i - (MAX_WOUND_DROPLETS - 1) / 2) * 0.024,
+  spreadY: (i % 2 === 0 ? -1 : 1) * 0.015,
+}));
+
 type ClipStateName = 'lying' | 'sitting' | 'idle' | 'walking';
 
 export interface DiscoveredBones {
@@ -158,14 +258,51 @@ interface PreparedMixamoRig {
 
 function normalizeClip(
   clip: THREE.AnimationClip,
-  targetName: ClipStateName
+  targetName: ClipStateName,
+  positionScale = 1
 ): THREE.AnimationClip {
   const cloned = clip.clone();
   cloned.name = targetName;
-  for (const track of cloned.tracks) {
+  for (let i = 0; i < cloned.tracks.length; i++) {
+    const track = cloned.tracks[i];
     track.name = track.name.replace(/^mixamorig\d*/, 'mixamorig');
+    if (
+      positionScale !== 1 &&
+      track.name.endsWith('.position') &&
+      track.values
+    ) {
+      const vals = track.values;
+      for (let j = 0; j < vals.length; j++) {
+        vals[j] *= positionScale;
+      }
+    }
   }
   return cloned;
+}
+
+function sanitizeBaseMixamoScene(source: THREE.Object3D): void {
+  if (sanitizedBaseScenes.has(source)) return;
+  sanitizedBaseScenes.add(source);
+
+  source.traverse((obj) => {
+    const mesh = obj as THREE.Mesh;
+    if (!mesh.isMesh && !(obj as THREE.SkinnedMesh).isSkinnedMesh) return;
+    mesh.castShadow = false;
+    mesh.receiveShadow = false;
+    mesh.raycast = NO_RAYCAST;
+    mesh.frustumCulled = false;
+
+    const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+    for (let i = 0; i < mats.length; i++) {
+      const m = mats[i];
+      if (!m) continue;
+      stripHeavyPbrMaps(m);
+      const std = m as THREE.MeshStandardMaterial;
+      if (std.isMeshStandardMaterial && std.map) {
+        std.map.colorSpace = THREE.SRGBColorSpace;
+      }
+    }
+  });
 }
 
 function applyAppearanceToMaterial(
@@ -175,9 +312,14 @@ function applyAppearanceToMaterial(
 ) {
   if (!(mat as THREE.MeshStandardMaterial).isMeshStandardMaterial) return;
   const std = mat as THREE.MeshStandardMaterial;
+  // Ensure heavy PBR textures stay stripped and base `map` instance is shared
+  std.normalMap = null;
+  std.roughnessMap = null;
+  std.aoMap = null;
+  std.metalnessMap = null;
   std.roughness = Math.max(0.72, std.roughness ?? 0.8);
   std.metalness = Math.min(0.1, std.metalness ?? 0.05);
-  std.envMapIntensity = 0.85;
+  std.envMapIntensity = 0.75;
   if (std.map) {
     std.map.colorSpace = THREE.SRGBColorSpace;
   }
@@ -213,13 +355,15 @@ function applyAppearanceToMaterial(
 }
 
 /**
- * Clones the Mixamo GLB via SkeletonUtils, individually clones SkinnedMesh materials
- * per patient index for appearance differentiation, and normalizes character scale.
+ * Clones the single base Mixamo GLB via SkeletonUtils, clones lightweight
+ * MeshStandardMaterials per patient (sharing the exact same `map` Texture
+ * instance with no normal/roughness/ao maps), and normalizes character scale.
  */
 function prepareClonedMixamoScene(
   source: THREE.Object3D,
   appearanceIndex: number
 ): PreparedMixamoRig {
+  sanitizeBaseMixamoScene(source);
   const cloned = SkeletonUtils.clone(source) as THREE.Group;
   const skinMaterials: THREE.MeshStandardMaterial[] = [];
   const preset =
@@ -236,8 +380,8 @@ function prepareClonedMixamoScene(
 
     if ((obj as THREE.Mesh).isMesh || (obj as THREE.SkinnedMesh).isSkinnedMesh) {
       const mesh = obj as THREE.Mesh;
-      mesh.castShadow = true;
-      mesh.receiveShadow = true;
+      mesh.castShadow = false;
+      mesh.receiveShadow = false;
       mesh.raycast = NO_RAYCAST;
       mesh.frustumCulled = false;
 
@@ -247,6 +391,7 @@ function prepareClonedMixamoScene(
         : [mesh.material];
       const nextMats = mats.map((m) => {
         if (!m) return m;
+        // Material.clone() shares the existing `map` Texture instance
         const mat = m.clone();
         applyAppearanceToMaterial(mat, meshNameLower, preset);
         if (
@@ -263,8 +408,8 @@ function prepareClonedMixamoScene(
 
   // Normalize character height around ~1.73m when unscaled
   cloned.updateMatrixWorld(true);
-  const box = new THREE.Box3().setFromObject(cloned);
-  const height = box.max.y - box.min.y;
+  _tmpBox3.setFromObject(cloned);
+  const height = _tmpBox3.max.y - _tmpBox3.min.y;
   if (height > 10 || (height > 0.05 && (height < 1.4 || height > 2.2))) {
     const factor = TARGET_HUMAN_HEIGHT_M / height;
     cloned.scale.multiplyScalar(factor);
@@ -341,12 +486,11 @@ function findPatientBones(clonedScene: THREE.Object3D): DiscoveredBones {
 
 function getInverseScaleForBone(bone: THREE.Object3D | null): [number, number, number] {
   if (!bone) return [1, 1, 1];
-  const worldScale = new THREE.Vector3();
-  bone.getWorldScale(worldScale);
+  bone.getWorldScale(_tmpWorldScale);
   return [
-    worldScale.x > 1e-5 ? 1 / worldScale.x : 1,
-    worldScale.y > 1e-5 ? 1 / worldScale.y : 1,
-    worldScale.z > 1e-5 ? 1 / worldScale.z : 1,
+    _tmpWorldScale.x > 1e-5 ? 1 / _tmpWorldScale.x : 1,
+    _tmpWorldScale.y > 1e-5 ? 1 / _tmpWorldScale.y : 1,
+    _tmpWorldScale.z > 1e-5 ? 1 / _tmpWorldScale.z : 1,
   ];
 }
 
@@ -378,10 +522,11 @@ function resolveBoneForKey(
   }
 }
 
-interface BoneAttachedHitboxProps {
-  bone: THREE.Object3D | null;
+interface RegisteredHitboxMeshProps {
   patientId: string;
   zone: BodyZone;
+  bodyPartKey: BodyPartKey;
+  bodyPartLabel: string;
   offset: [number, number, number];
   size: [number, number, number];
   isHighlighted: boolean;
@@ -389,61 +534,101 @@ interface BoneAttachedHitboxProps {
   nameSuffix?: string;
 }
 
-function BoneAttachedHitbox({
-  bone,
+function RegisteredHitboxMesh({
   patientId,
   zone,
+  bodyPartKey,
+  bodyPartLabel,
   offset,
   size,
   isHighlighted,
   debugShowHitboxes,
   nameSuffix = '',
-}: BoneAttachedHitboxProps) {
-  const invScale = useMemo(() => getInverseScaleForBone(bone), [bone]);
-  if (!bone) return null;
+}: RegisteredHitboxMeshProps) {
+  const meshRef = useRef<THREE.Mesh>(null);
+
+  useEffect(() => {
+    const mesh = meshRef.current;
+    if (!mesh) return;
+    mesh.userData = {
+      isBodyHitbox: true,
+      patientId,
+      zone,
+      bodyPartKey,
+      bodyPartLabel,
+    };
+    registerBodyHitbox(mesh);
+    return () => {
+      unregisterBodyHitbox(mesh);
+    };
+  }, [patientId, zone, bodyPartKey, bodyPartLabel]);
 
   const debugColor = ZONE_DEBUG_COLORS[zone];
   const isVisible = isHighlighted || debugShowHitboxes;
 
+  return (
+    <mesh
+      ref={meshRef}
+      position={offset}
+      visible={isVisible}
+      userData={{
+        isBodyHitbox: true,
+        patientId,
+        zone,
+        bodyPartKey,
+        bodyPartLabel,
+      }}
+      name={`hitbox-${patientId}-${bodyPartKey}${nameSuffix}`}
+    >
+      <boxGeometry args={size} />
+      {isHighlighted ? (
+        <meshStandardMaterial
+          color="#22d3ee"
+          emissive="#22d3ee"
+          emissiveIntensity={1.5}
+          transparent
+          opacity={0.36}
+          depthWrite={false}
+          toneMapped={false}
+        />
+      ) : debugShowHitboxes ? (
+        <meshStandardMaterial
+          color={debugColor}
+          emissive={debugColor}
+          emissiveIntensity={0.65}
+          transparent
+          opacity={0.28}
+          depthWrite={false}
+          wireframe={false}
+          toneMapped={false}
+        />
+      ) : (
+        <meshBasicMaterial
+          transparent
+          opacity={0}
+          depthWrite={false}
+          colorWrite={false}
+        />
+      )}
+    </mesh>
+  );
+}
+
+interface BoneAttachedHitboxProps extends RegisteredHitboxMeshProps {
+  bone: THREE.Object3D | null;
+}
+
+function BoneAttachedHitbox({
+  bone,
+  ...meshProps
+}: BoneAttachedHitboxProps) {
+  const invScale = useMemo(() => getInverseScaleForBone(bone), [bone]);
+
+  if (!bone) return null;
+
   return createPortal(
     <group scale={invScale}>
-      <mesh
-        position={offset}
-        visible={isVisible}
-        userData={{ patientId, zone }}
-        name={`hitbox-${patientId}-${zone}${nameSuffix}`}
-      >
-        <boxGeometry args={size} />
-        {isHighlighted ? (
-          <meshStandardMaterial
-            color="#22d3ee"
-            emissive="#22d3ee"
-            emissiveIntensity={1.5}
-            transparent
-            opacity={0.36}
-            depthWrite={false}
-            toneMapped={false}
-          />
-        ) : debugShowHitboxes ? (
-          <meshStandardMaterial
-            color={debugColor}
-            emissive={debugColor}
-            emissiveIntensity={0.65}
-            transparent
-            opacity={0.28}
-            depthWrite={false}
-            wireframe={false}
-            toneMapped={false}
-          />
-        ) : (
-          <meshBasicMaterial
-            transparent
-            opacity={0}
-            depthWrite={false}
-            colorWrite={false}
-          />
-        )}
-      </mesh>
+      <RegisteredHitboxMesh {...meshProps} />
     </group>,
     bone
   );
@@ -464,23 +649,65 @@ function BoneWoundEffect({
   const patchRef = useRef<THREE.Mesh>(null);
   const glowRingRef = useRef<THREE.Mesh>(null);
   const dropletsRef = useRef<THREE.Group>(null);
+  const elapsedRef = useRef(0);
 
-  const dropCount =
-    wound.severity === 'arterial' ? 5 : wound.severity === 'venous' ? 4 : 3;
+  const activeDropCount =
+    wound.severity === 'arterial' ? 3 : wound.severity === 'venous' ? 3 : 2;
 
-  const dropConfigs = useMemo(
-    () =>
-      Array.from({ length: dropCount }, (_, i) => ({
-        phaseOffset: i / dropCount,
-        spreadX: (i - (dropCount - 1) / 2) * 0.024,
-        spreadY: ((i % 2 === 0 ? -1 : 1) * 0.015),
-      })),
-    [dropCount]
-  );
+  const isHeadWound = wound.boneKey === 'head';
+  const wrapRadius = wound.limbRadius;
+  const basePatchScale =
+    wound.severity === 'arterial'
+      ? 0.055
+      : wound.severity === 'venous'
+        ? 0.045
+        : 0.036;
+  const patchScale = isHeadWound ? basePatchScale * 0.55 : basePatchScale;
 
-  useFrame(({ clock }) => {
+  // Pooled bleeding geometries & materials (<= 5 fixed meshes total, disposed on unmount)
+  const bleedPool = useMemo(() => {
+    const patchGeo = new THREE.SphereGeometry(patchScale, 10, 8);
+    const patchMat = new THREE.MeshStandardMaterial({
+      color: '#991b1b',
+      emissive: '#ef4444',
+      emissiveIntensity: 1.1,
+      roughness: 0.22,
+      metalness: 0.15,
+    });
+    const ringGeo = new THREE.RingGeometry(patchScale * 0.9, patchScale * 1.55, 16);
+    const ringMat = new THREE.MeshBasicMaterial({
+      color: '#ef4444',
+      transparent: true,
+      opacity: 0.45,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const dropGeo = new THREE.SphereGeometry(1, 6, 6);
+    const dropMat = new THREE.MeshStandardMaterial({
+      color: '#dc2626',
+      emissive: '#991b1b',
+      emissiveIntensity: 0.85,
+      roughness: 0.15,
+    });
+    return { patchGeo, patchMat, ringGeo, ringMat, dropGeo, dropMat };
+  }, [patchScale]);
+
+  useEffect(() => {
+    return () => {
+      bleedPool.patchGeo.dispose();
+      bleedPool.patchMat.dispose();
+      bleedPool.ringGeo.dispose();
+      bleedPool.ringMat.dispose();
+      bleedPool.dropGeo.dispose();
+      bleedPool.dropMat.dispose();
+    };
+  }, [bleedPool]);
+
+  useFrame((_, delta) => {
+    const dt = Number.isFinite(delta) ? Math.min(Math.max(delta, 0), 0.05) : 0;
     if (isHemostased) return;
-    const t = clock.elapsedTime;
+    elapsedRef.current += dt;
+    const t = elapsedRef.current;
     const pulseFreq =
       wound.severity === 'arterial'
         ? 1.85
@@ -498,182 +725,151 @@ function BoneWoundEffect({
             : 0.75;
       const s = baseScale * (0.9 + pulse * 0.25);
       patchRef.current.scale.set(s, s * 1.25, s);
-      const mat = patchRef.current.material as THREE.MeshStandardMaterial;
-      mat.emissiveIntensity =
+      bleedPool.patchMat.emissiveIntensity =
         wound.severity === 'arterial' ? 0.8 + pulse * 1.1 : 0.45 + pulse * 0.65;
     }
 
     if (glowRingRef.current) {
       const ringScale = 0.85 + pulse * 0.5;
       glowRingRef.current.scale.setScalar(ringScale);
-      const mat = glowRingRef.current.material as THREE.MeshBasicMaterial;
-      mat.opacity = 0.28 + (1 - pulse) * 0.35;
+      bleedPool.ringMat.opacity = 0.28 + (1 - pulse) * 0.35;
     }
 
     if (dropletsRef.current) {
-      dropletsRef.current.children.forEach((child, i) => {
-        const cfg = dropConfigs[i];
+      const children = dropletsRef.current.children;
+      const reach =
+        wound.severity === 'arterial'
+          ? 0.19
+          : wound.severity === 'venous'
+            ? 0.08
+            : 0.045;
+      const dripAmp = wound.severity === 'arterial' ? 0.14 : 0.09;
+      const dropSize = wound.severity === 'arterial' ? 0.019 : 0.013;
+
+      for (let i = 0; i < children.length; i++) {
+        const child = children[i];
+        if (i >= activeDropCount) {
+          child.visible = false;
+          continue;
+        }
+        child.visible = true;
+        const cfg = WOUND_DROP_CONFIGS[i];
         const life = (t * pulseFreq + cfg.phaseOffset) % 1;
-        const reach =
-          wound.severity === 'arterial'
-            ? 0.19
-            : wound.severity === 'venous'
-              ? 0.08
-              : 0.045;
         const arcOut = Math.sin(life * Math.PI) * reach;
-        const dripDown = -life * (wound.severity === 'arterial' ? 0.14 : 0.09);
+        const dripDown = -life * dripAmp;
         child.position.set(
           cfg.spreadX * life,
           dripDown + cfg.spreadY * life,
           arcOut + life * 0.04
         );
-        const dropSize =
-          wound.severity === 'arterial' ? 0.019 : 0.013;
         child.scale.setScalar(dropSize * (1 - life * 0.45));
-      });
+      }
     }
   });
 
   if (!bone) return null;
 
-  const isHeadWound = wound.boneKey === 'head';
-  const wrapRadius = wound.limbRadius;
-  const basePatchScale =
-    wound.severity === 'arterial'
-      ? 0.055
-      : wound.severity === 'venous'
-        ? 0.045
-        : 0.036;
-  const patchScale = isHeadWound ? basePatchScale * 0.55 : basePatchScale;
-
   return createPortal(
     <group scale={invScale}>
-      {!isHemostased ? (
-        <group
-          position={wound.offset}
-          rotation={wound.rotation ?? [0, 0, 0]}
-        >
-          {/* Pulsing 3D Blood Wound Patch */}
-          <mesh ref={patchRef} raycast={NO_RAYCAST}>
-            <sphereGeometry args={[patchScale, 12, 10]} />
-            <meshStandardMaterial
-              color="#991b1b"
-              emissive="#ef4444"
-              emissiveIntensity={1.1}
-              roughness={0.22}
-              metalness={0.15}
+      {/* Pooled Bleeding Group (reused via visible toggle; max 5 fixed meshes) */}
+      <group
+        position={wound.offset}
+        rotation={wound.rotation ?? [0, 0, 0]}
+        visible={!isHemostased}
+      >
+        <mesh
+          ref={patchRef}
+          geometry={bleedPool.patchGeo}
+          material={bleedPool.patchMat}
+          raycast={NO_RAYCAST}
+        />
+        <mesh
+          ref={glowRingRef}
+          position={[0, 0, 0.012]}
+          geometry={bleedPool.ringGeo}
+          material={bleedPool.ringMat}
+          raycast={NO_RAYCAST}
+        />
+        <group ref={dropletsRef}>
+          {WOUND_DROP_CONFIGS.map((_, idx) => (
+            <mesh
+              key={`drop-${wound.id}-${idx}`}
+              geometry={bleedPool.dropGeo}
+              material={bleedPool.dropMat}
+              raycast={NO_RAYCAST}
             />
-          </mesh>
+          ))}
+        </group>
+      </group>
 
-          {/* Outer Pulsing Hemorrhage Halo for ADS Clarity */}
-          <mesh
-            ref={glowRingRef}
-            position={[0, 0, 0.012]}
-            raycast={NO_RAYCAST}
-          >
-            <ringGeometry args={[patchScale * 0.9, patchScale * 1.55, 20]} />
-            <meshBasicMaterial
-              color="#ef4444"
-              transparent
-              opacity={0.45}
-              side={THREE.DoubleSide}
-              depthWrite={false}
-            />
-          </mesh>
-
-          {/* Dripping / Spurting Blood Droplet Particles */}
-          <group ref={dropletsRef}>
-            {dropConfigs.map((_, idx) => (
-              <mesh key={`drop-${wound.id}-${idx}`} raycast={NO_RAYCAST}>
-                <sphereGeometry args={[1, 6, 6]} />
-                <meshStandardMaterial
-                  color="#dc2626"
-                  emissive="#991b1b"
-                  emissiveIntensity={0.85}
-                  roughness={0.15}
-                />
-              </mesh>
-            ))}
+      {isHemostased &&
+        (wound.treatmentVisual === 'tourniquet' ? (
+          /* CAT Tourniquet Mesh (Black strap + Orange windlass + soaked gauze pad) */
+          <group position={[0, wound.offset[1], 0]} rotation={[0, 0, 0]}>
+            <mesh raycast={NO_RAYCAST}>
+              <cylinderGeometry args={[wrapRadius, wrapRadius, 0.068, 14]} />
+              <meshStandardMaterial color="#111827" roughness={0.7} />
+            </mesh>
+            <mesh position={[0, 0, wrapRadius + 0.008]} raycast={NO_RAYCAST}>
+              <boxGeometry args={[0.075, 0.038, 0.024]} />
+              <meshStandardMaterial
+                color="#f97316"
+                emissive="#ea580c"
+                emissiveIntensity={0.65}
+                roughness={0.4}
+              />
+            </mesh>
+            <mesh
+              position={[0, -0.045, wrapRadius - 0.008]}
+              raycast={NO_RAYCAST}
+            >
+              <boxGeometry args={[0.075, 0.055, 0.02]} />
+              <meshStandardMaterial color="#e2e8f0" roughness={0.85} />
+            </mesh>
           </group>
-        </group>
-      ) : wound.treatmentVisual === 'tourniquet' ? (
-        /* CAT Tourniquet Mesh (Black strap + Orange windlass + soaked gauze pad) */
-        <group
-          position={[0, wound.offset[1], 0]}
-          rotation={[0, 0, 0]}
-        >
-          <mesh castShadow raycast={NO_RAYCAST}>
-            <cylinderGeometry
-              args={[wrapRadius, wrapRadius, 0.068, 18]}
-            />
-            <meshStandardMaterial color="#111827" roughness={0.7} />
-          </mesh>
-          <mesh
-            position={[0, 0, wrapRadius + 0.008]}
-            raycast={NO_RAYCAST}
+        ) : isHeadWound ? (
+          /* Compact Forehead/Temple Gauze Patch (does not cover whole cranium) */
+          <group
+            position={wound.offset}
+            rotation={wound.rotation ?? [0.05, 0.2, -0.08]}
           >
-            <boxGeometry args={[0.075, 0.038, 0.024]} />
-            <meshStandardMaterial
-              color="#f97316"
-              emissive="#ea580c"
-              emissiveIntensity={0.65}
-              roughness={0.4}
-            />
-          </mesh>
-          <mesh
-            position={[0, -0.045, wrapRadius - 0.008]}
-            raycast={NO_RAYCAST}
-          >
-            <boxGeometry args={[0.075, 0.055, 0.02]} />
-            <meshStandardMaterial color="#e2e8f0" roughness={0.85} />
-          </mesh>
-        </group>
-      ) : isHeadWound ? (
-        /* Compact Forehead/Temple Gauze Patch (does not cover whole cranium) */
-        <group
-          position={wound.offset}
-          rotation={wound.rotation ?? [0.05, 0.2, -0.08]}
-        >
-          <mesh castShadow raycast={NO_RAYCAST}>
-            <boxGeometry args={[0.048, 0.032, 0.01]} />
-            <meshStandardMaterial color="#f8fafc" roughness={0.85} />
-          </mesh>
-          <mesh position={[0, 0, -0.001]} raycast={NO_RAYCAST}>
-            <boxGeometry args={[0.068, 0.011, 0.007]} />
-            <meshStandardMaterial color="#cbd5e1" roughness={0.8} />
-          </mesh>
-          <mesh position={[0, 0, 0.004]} raycast={NO_RAYCAST}>
-            <sphereGeometry args={[0.009, 8, 8]} />
-            <meshStandardMaterial color="#7f1d1d" roughness={0.75} />
-          </mesh>
-        </group>
-      ) : (
-        /* Limb Elastic Compression Bandage Wrap */
-        <group position={[0, wound.offset[1], 0]}>
-          <mesh castShadow raycast={NO_RAYCAST}>
-            <cylinderGeometry
-              args={[wrapRadius + 0.008, wrapRadius + 0.008, 0.14, 18]}
-            />
-            <meshStandardMaterial color="#f8fafc" roughness={0.85} />
-          </mesh>
-          <mesh position={[0, 0.042, 0]} raycast={NO_RAYCAST}>
-            <torusGeometry args={[wrapRadius + 0.008, 0.01, 8, 20]} />
-            <meshStandardMaterial color="#e2e8f0" roughness={0.8} />
-          </mesh>
-          <mesh position={[0, -0.042, 0]} raycast={NO_RAYCAST}>
-            <torusGeometry args={[wrapRadius + 0.008, 0.01, 8, 20]} />
-            <meshStandardMaterial color="#e2e8f0" roughness={0.8} />
-          </mesh>
-          {/* Medical clip & faint absorbed stain */}
-          <mesh
-            position={[0, 0, wrapRadius + 0.014]}
-            raycast={NO_RAYCAST}
-          >
-            <boxGeometry args={[0.032, 0.045, 0.014]} />
-            <meshStandardMaterial color="#38bdf8" roughness={0.45} />
-          </mesh>
-        </group>
-      )}
+            <mesh raycast={NO_RAYCAST}>
+              <boxGeometry args={[0.048, 0.032, 0.01]} />
+              <meshStandardMaterial color="#f8fafc" roughness={0.85} />
+            </mesh>
+            <mesh position={[0, 0, -0.001]} raycast={NO_RAYCAST}>
+              <boxGeometry args={[0.068, 0.011, 0.007]} />
+              <meshStandardMaterial color="#cbd5e1" roughness={0.8} />
+            </mesh>
+            <mesh position={[0, 0, 0.004]} raycast={NO_RAYCAST}>
+              <sphereGeometry args={[0.009, 8, 8]} />
+              <meshStandardMaterial color="#7f1d1d" roughness={0.75} />
+            </mesh>
+          </group>
+        ) : (
+          /* Limb Elastic Compression Bandage Wrap */
+          <group position={[0, wound.offset[1], 0]}>
+            <mesh raycast={NO_RAYCAST}>
+              <cylinderGeometry
+                args={[wrapRadius + 0.008, wrapRadius + 0.008, 0.14, 14]}
+              />
+              <meshStandardMaterial color="#f8fafc" roughness={0.85} />
+            </mesh>
+            <mesh position={[0, 0.042, 0]} raycast={NO_RAYCAST}>
+              <torusGeometry args={[wrapRadius + 0.008, 0.01, 6, 14]} />
+              <meshStandardMaterial color="#e2e8f0" roughness={0.8} />
+            </mesh>
+            <mesh position={[0, -0.042, 0]} raycast={NO_RAYCAST}>
+              <torusGeometry args={[wrapRadius + 0.008, 0.01, 6, 14]} />
+              <meshStandardMaterial color="#e2e8f0" roughness={0.8} />
+            </mesh>
+            {/* Medical clip */}
+            <mesh position={[0, 0, wrapRadius + 0.014]} raycast={NO_RAYCAST}>
+              <boxGeometry args={[0.032, 0.045, 0.014]} />
+              <meshStandardMaterial color="#38bdf8" roughness={0.45} />
+            </mesh>
+          </group>
+        ))}
     </group>,
     bone
   );
@@ -701,8 +897,8 @@ function PatientAccessories({ bones, preset }: PatientAccessoriesProps) {
             {preset.vestColor && (
               <group position={[0, -0.02, 0.008]} scale={[1.15, 1, 0.74]}>
                 {/* Tailored hi-vis safety vest shell */}
-                <mesh castShadow raycast={NO_RAYCAST}>
-                  <cylinderGeometry args={[0.145, 0.132, 0.26, 16]} />
+                <mesh raycast={NO_RAYCAST}>
+                  <cylinderGeometry args={[0.145, 0.132, 0.26, 12]} />
                   <meshStandardMaterial
                     color={preset.vestColor}
                     emissive={preset.vestColor}
@@ -807,7 +1003,7 @@ function CrtPerfusionIndicator({
   }, [triggerCount]);
 
   useFrame((_, delta) => {
-    const dt = Math.min(delta, 0.05);
+    const dt = Number.isFinite(delta) ? Math.min(Math.max(delta, 0), 0.05) : 0;
     const shouldShow = isActive || forcedCyclesLeftRef.current > 0;
 
     if (groupRef.current) {
@@ -925,12 +1121,15 @@ export function MixamoPatientModel({
 }: MixamoPatientModelProps) {
   const isInspecting = useTriageStore((s) => s.isInspecting);
   const inspectedPatientId = useTriageStore((s) => s.inspectedPatientId);
-  const hoveredZone = useTriageStore((s) => s.hoveredZone);
+  const hoveredBodyPart = useTriageStore((s) => s.hoveredBodyPart);
   const debugShowHitboxes = useTriageStore((s) => s.debugShowHitboxes);
   const actionLogs = useTriageStore((s) => s.actionLogs);
 
   const isThisInspected = isInspecting && inspectedPatientId === patient.id;
-  const activeHoveredZone = isThisInspected ? hoveredZone : null;
+  const activeBodyPartKey =
+    isThisInspected && hoveredBodyPart?.patientId === patient.id
+      ? hoveredBodyPart.bodyPartKey
+      : null;
 
   const { vitals, state, wounds, appearanceIndex } = patient;
   const tagColor = state.assignedTag ? TAG_COLORS[state.assignedTag] : null;
@@ -941,26 +1140,18 @@ export function MixamoPatientModel({
         PATIENT_APPEARANCE_PRESETS.length
     ];
 
-  // Load cached GLB models (shared across instances via drei/three cache)
-  const lyingGltf = useGLTF(MODEL_PATHS.lying);
+  // Load single base skin model (sitting.glb) & extract AnimationClips only from lying/walking GLBs
   const sittingGltf = useGLTF(MODEL_PATHS.sitting);
-  const walkingGltf = useGLTF(MODEL_PATHS.walking);
+  const extraClips = useExtraAnimationClips();
+  const baseRootScale = useMemo(() => {
+    const rootObj = sittingGltf.scene.getObjectByName('MixamoCharacterRoot');
+    return rootObj ? rootObj.scale.x || 1 : 1;
+  }, [sittingGltf.scene]);
 
-  const sourceModel = useMemo(() => {
-    if (patient.initialPose === 'SUPINE') return lyingGltf.scene;
-    if (patient.initialPose === 'WALKING_LIMP') return walkingGltf.scene;
-    return sittingGltf.scene;
-  }, [
-    patient.initialPose,
-    lyingGltf.scene,
-    sittingGltf.scene,
-    walkingGltf.scene,
-  ]);
-
-  // Independent cloned rig per patient via SkeletonUtils.clone + per-patient material tinting
+  // Independent cloned rig per patient via SkeletonUtils.clone + per-patient material tinting (shared texture map)
   const preparedRig = useMemo(
-    () => prepareClonedMixamoScene(sourceModel, appearanceIndex),
-    [sourceModel, appearanceIndex]
+    () => prepareClonedMixamoScene(sittingGltf.scene, appearanceIndex),
+    [sittingGltf.scene, appearanceIndex]
   );
   const clonedScene = preparedRig.scene;
   const skinMaterials = preparedRig.skinMaterials;
@@ -1029,33 +1220,38 @@ export function MixamoPatientModel({
     [bones.leftLeg]
   );
 
-  // Build non-colliding normalized AnimationClips
+  // Build non-colliding normalized AnimationClips (rescaling Hips translation to baseRootScale)
   const clips = useMemo(() => {
     const out: THREE.AnimationClip[] = [];
 
-    const rawLying =
-      lyingGltf.animations.find((a) => a.name === 'lying') ??
-      lyingGltf.animations[0];
-    if (rawLying) out.push(normalizeClip(rawLying, 'lying'));
+    if (extraClips.lyingClip) {
+      const posScale =
+        baseRootScale > 1e-6 ? extraClips.lyingRootScale / baseRootScale : 1;
+      out.push(normalizeClip(extraClips.lyingClip, 'lying', posScale));
+    }
 
     const rawSitting =
       sittingGltf.animations.find((a) => a.name === 'sitting') ??
       sittingGltf.animations[0];
-    if (rawSitting) out.push(normalizeClip(rawSitting, 'sitting'));
+    if (rawSitting) out.push(normalizeClip(rawSitting, 'sitting', 1));
 
     const rawIdle = sittingGltf.animations.find((a) => a.name === 'idle');
-    if (rawIdle) out.push(normalizeClip(rawIdle, 'idle'));
+    if (rawIdle) out.push(normalizeClip(rawIdle, 'idle', 1));
 
-    const rawWalking =
-      walkingGltf.animations.find((a) => a.name === 'walking') ??
-      walkingGltf.animations[0];
-    if (rawWalking) out.push(normalizeClip(rawWalking, 'walking'));
+    if (extraClips.walkingClip) {
+      const posScale =
+        baseRootScale > 1e-6 ? extraClips.walkingRootScale / baseRootScale : 1;
+      out.push(normalizeClip(extraClips.walkingClip, 'walking', posScale));
+    }
 
     return out;
   }, [
-    lyingGltf.animations,
+    baseRootScale,
+    extraClips.lyingClip,
+    extraClips.lyingRootScale,
+    extraClips.walkingClip,
+    extraClips.walkingRootScale,
     sittingGltf.animations,
-    walkingGltf.animations,
   ]);
 
   const rootRef = useRef<THREE.Group>(null);
@@ -1108,27 +1304,44 @@ export function MixamoPatientModel({
     activeActionRef.current = nextAction;
   }, [actions, targetClip]);
 
-  // Cleanup AnimationMixer & cloned materials on unmount
+  // Cleanup AnimationMixer, cloned materials (preserving shared map texture), and pooled breath resources
+  const breathPool = useMemo(
+    () => ({
+      geo: new THREE.DodecahedronGeometry(0.45, 0),
+      mat: new THREE.MeshBasicMaterial({
+        color: '#e2e8f0',
+        transparent: true,
+        opacity: 0.3,
+        depthWrite: false,
+      }),
+    }),
+    []
+  );
+
   useEffect(() => {
     return () => {
       activeActionRef.current = null;
       mixer.stopAllAction();
       mixer.uncacheRoot(clonedScene);
-      clonedScene.traverse((obj) => {
-        if ((obj as THREE.Mesh).isMesh) {
-          const mesh = obj as THREE.Mesh;
-          const mats = Array.isArray(mesh.material)
-            ? mesh.material
-            : [mesh.material];
-          mats.forEach((m) => m?.dispose());
-        }
+      disposeObject3DResources(clonedScene, {
+        disposeGeometries: false, // Geometries are shared with sittingGltf.scene
+        disposeMaterials: true,
+        disposeTextures: false, // Base `map` Texture is shared across all 5 patients
       });
+      breathPool.geo.dispose();
+      breathPool.mat.dispose();
     };
-  }, [clonedScene, mixer]);
+  }, [clonedScene, mixer, breathPool]);
 
   const breathGroupRef = useRef<THREE.Group>(null);
   const bloodPoolRef = useRef<THREE.Mesh>(null);
   const bloodRadiusRef = useRef(0.32);
+
+  useEffect(() => {
+    if (actionLogs.length === 0 && !state.tourniquetApplied) {
+      bloodRadiusRef.current = 0.32;
+    }
+  }, [actionLogs.length, state.tourniquetApplied]);
 
   // Base quaternions captured right after mixer.update(delta) so frozen clips (e.g. lying apnea) never accumulate offsets
   const basePoseQuatsRef = useRef({
@@ -1157,24 +1370,6 @@ export function MixamoPatientModel({
   const neckYawOffsetRef = useRef(0);
   const neckRollOffsetRef = useRef(0);
 
-  // Scratch math objects to avoid per-frame GC allocations
-  const scratchEuler = useMemo(() => new THREE.Euler(0, 0, 0, 'YXZ'), []);
-  const scratchQuat = useMemo(() => new THREE.Quaternion(), []);
-  const scratchLocalCam = useMemo(() => new THREE.Vector3(), []);
-  const scratchLocalDir = useMemo(() => new THREE.Vector3(), []);
-  const scratchHeadPos = useMemo(() => new THREE.Vector3(), []);
-  const scratchTargetSkin = useMemo(() => new THREE.Color(), []);
-  const scratchTargetEmissive = useMemo(() => new THREE.Color(), []);
-
-  const breathPuffs = useMemo(
-    () =>
-      Array.from({ length: 4 }, (_, i) => ({
-        phaseOffset: i * 0.25,
-        driftX: (i % 2 === 0 ? 1 : -1) * 0.025,
-      })),
-    []
-  );
-
   /**
    * 1. Restores the previous frame's base bone quaternions (preventing Three.js PropertyMixer caching
    *    from leaving additive offsets on frozen clips such as supine apnea),
@@ -1183,8 +1378,8 @@ export function MixamoPatientModel({
    * 4. Computes camera local direction via `parent.worldToLocal` and applies clamped additive offsets.
    */
   useFrame(({ clock, camera }, delta) => {
-    const dt = Math.min(delta, 0.05);
-    const t = clock.elapsedTime;
+    const dt = Number.isFinite(delta) ? Math.min(Math.max(delta, 0), 0.05) : 0;
+    const t = Number.isFinite(clock.elapsedTime) ? clock.elapsedTime : 0;
     const effectiveRR = state.airwayOpened
       ? vitals.breathsPerMinAfterAirway
       : vitals.breathsPerMinInitial;
@@ -1247,17 +1442,23 @@ export function MixamoPatientModel({
     if (bones.spine2) {
       const expandX = isTachypnea ? 0.058 : 0.046;
       const expandZ = isTachypnea ? 0.088 : 0.072;
-      bones.spine2.scale.set(
-        baseSpine2Scale.x * (1 + breathWave * expandX),
-        baseSpine2Scale.y,
-        baseSpine2Scale.z * (1 + breathWave * expandZ)
-      );
+      const sx = baseSpine2Scale.x * (1 + breathWave * expandX);
+      const sy = baseSpine2Scale.y;
+      const sz = baseSpine2Scale.z * (1 + breathWave * expandZ);
+      if (Number.isFinite(sx) && Number.isFinite(sy) && Number.isFinite(sz)) {
+        bones.spine2.scale.set(sx, sy, sz);
+      }
 
-      if (breathWave > 1e-4) {
+      if (Number.isFinite(breathWave) && breathWave > 1e-4) {
         const pitchAmp = isTachypnea ? -0.052 : -0.034;
-        scratchEuler.set(breathWave * pitchAmp, 0, 0, 'YXZ');
-        scratchQuat.setFromEuler(scratchEuler);
-        bones.spine2.quaternion.multiply(scratchQuat);
+        const spinePitch = breathWave * pitchAmp;
+        if (Number.isFinite(spinePitch)) {
+          _scratchEuler.set(spinePitch, 0, 0, 'YXZ');
+          _scratchQuat.setFromEuler(_scratchEuler);
+          if (isFiniteQuat(_scratchQuat)) {
+            bones.spine2.quaternion.multiply(_scratchQuat);
+          }
+        }
       }
     }
 
@@ -1267,26 +1468,28 @@ export function MixamoPatientModel({
       : effectiveRR >= 22
         ? 0.02
         : 0;
-    if (shoulderAmp > 0 && breathWave > 1e-4) {
+    if (shoulderAmp > 0 && Number.isFinite(breathWave) && breathWave > 1e-4) {
       if (bones.leftShoulder) {
-        scratchEuler.set(
-          -breathWave * shoulderAmp * 0.45,
-          0,
-          -breathWave * shoulderAmp,
-          'YXZ'
-        );
-        scratchQuat.setFromEuler(scratchEuler);
-        bones.leftShoulder.quaternion.multiply(scratchQuat);
+        const lPitch = -breathWave * shoulderAmp * 0.45;
+        const lRoll = -breathWave * shoulderAmp;
+        if (Number.isFinite(lPitch) && Number.isFinite(lRoll)) {
+          _scratchEuler.set(lPitch, 0, lRoll, 'YXZ');
+          _scratchQuat.setFromEuler(_scratchEuler);
+          if (isFiniteQuat(_scratchQuat)) {
+            bones.leftShoulder.quaternion.multiply(_scratchQuat);
+          }
+        }
       }
       if (bones.rightShoulder) {
-        scratchEuler.set(
-          -breathWave * shoulderAmp * 0.45,
-          0,
-          breathWave * shoulderAmp,
-          'YXZ'
-        );
-        scratchQuat.setFromEuler(scratchEuler);
-        bones.rightShoulder.quaternion.multiply(scratchQuat);
+        const rPitch = -breathWave * shoulderAmp * 0.45;
+        const rRoll = breathWave * shoulderAmp;
+        if (Number.isFinite(rPitch) && Number.isFinite(rRoll)) {
+          _scratchEuler.set(rPitch, 0, rRoll, 'YXZ');
+          _scratchQuat.setFromEuler(_scratchEuler);
+          if (isFiniteQuat(_scratchQuat)) {
+            bones.rightShoulder.quaternion.multiply(_scratchQuat);
+          }
+        }
       }
     }
 
@@ -1303,21 +1506,21 @@ export function MixamoPatientModel({
 
       if (isCyanotic) {
         // Hypoxic / airway-obstructed cyanosis: dark bluish-purple tint (#8fa4c9)
-        scratchTargetSkin.copy(baseSkinColor).lerp(SKIN_CYANOSIS_COLOR, 0.88);
-        scratchTargetEmissive.copy(SKIN_CYANOSIS_EMISSIVE);
+        _scratchTargetSkin.copy(baseSkinColor).lerp(SKIN_CYANOSIS_COLOR, 0.88);
+        _scratchTargetEmissive.copy(SKIN_CYANOSIS_EMISSIVE);
         targetEmissiveIntensity = 0.16;
         skinLerpRate = 2.4;
       } else if (isPallor) {
         // Hemorrhagic shock pallor: cold desaturated pale (#d8d5ce)
         const pallorStrength = state.tourniquetApplied ? 0.72 : 0.9;
-        scratchTargetSkin.copy(baseSkinColor).lerp(SKIN_PALLOR_COLOR, pallorStrength);
-        scratchTargetEmissive.copy(SKIN_PALLOR_EMISSIVE);
+        _scratchTargetSkin.copy(baseSkinColor).lerp(SKIN_PALLOR_COLOR, pallorStrength);
+        _scratchTargetEmissive.copy(SKIN_PALLOR_EMISSIVE);
         targetEmissiveIntensity = 0.07;
         skinLerpRate = 1.4;
       } else {
         // Normal or recovering oxygenation after airway opened (e.g. P3 HEAD_Q)
-        scratchTargetSkin.copy(baseSkinColor);
-        scratchTargetEmissive.copy(SKIN_NORMAL_EMISSIVE);
+        _scratchTargetSkin.copy(baseSkinColor);
+        _scratchTargetEmissive.copy(SKIN_NORMAL_EMISSIVE);
         targetEmissiveIntensity = 0;
         // Gradual realistic re-oxygenation recovery when airway was opened
         skinLerpRate = state.airwayOpened && vitals.breathsPerMinInitial === 0 ? 0.55 : 2.0;
@@ -1326,8 +1529,8 @@ export function MixamoPatientModel({
       const skinAlpha = 1 - Math.exp(-skinLerpRate * dt);
       for (let i = 0; i < skinMaterials.length; i++) {
         const mat = skinMaterials[i];
-        mat.color.lerp(scratchTargetSkin, skinAlpha);
-        mat.emissive.lerp(scratchTargetEmissive, skinAlpha);
+        mat.color.lerp(_scratchTargetSkin, skinAlpha);
+        mat.emissive.lerp(_scratchTargetEmissive, skinAlpha);
         mat.emissiveIntensity = THREE.MathUtils.lerp(
           mat.emissiveIntensity,
           targetEmissiveIntensity,
@@ -1356,41 +1559,43 @@ export function MixamoPatientModel({
       if (refBone && parentBone) {
         parentBone.updateWorldMatrix(true, false);
         refBone.updateWorldMatrix(true, false);
-        refBone.getWorldPosition(scratchHeadPos);
-        const dist = scratchHeadPos.distanceTo(camera.position);
+        refBone.getWorldPosition(_scratchHeadPos);
+        const dist = _scratchHeadPos.distanceTo(camera.position);
 
         if (dist <= ALERT_LOOK_RANGE_M || isThisInspected) {
-          scratchLocalCam.copy(camera.position);
-          parentBone.worldToLocal(scratchLocalCam);
+          _scratchLocalCam.copy(camera.position);
+          parentBone.worldToLocal(_scratchLocalCam);
 
           if (bones.head && parentBone === bones.head.parent) {
-            scratchLocalDir.subVectors(scratchLocalCam, bones.head.position);
+            _scratchLocalDir.subVectors(_scratchLocalCam, bones.head.position);
           } else {
-            scratchLocalDir.copy(scratchLocalCam);
+            _scratchLocalDir.copy(_scratchLocalCam);
           }
 
-          const rawYaw = Math.atan2(scratchLocalDir.x, scratchLocalDir.z);
-          const horizDist = Math.hypot(scratchLocalDir.x, scratchLocalDir.z);
+          const rawYaw = Math.atan2(_scratchLocalDir.x, _scratchLocalDir.z);
+          const horizDist = Math.hypot(_scratchLocalDir.x, _scratchLocalDir.z);
           const rawPitch = -Math.atan2(
-            scratchLocalDir.y,
+            _scratchLocalDir.y,
             Math.max(0.05, horizDist)
           );
 
-          const clampedYaw = THREE.MathUtils.clamp(
-            rawYaw,
-            -MAX_YAW_RAD,
-            MAX_YAW_RAD
-          );
-          const clampedPitch = THREE.MathUtils.clamp(
-            rawPitch,
-            -MAX_PITCH_RAD,
-            MAX_PITCH_RAD
-          );
+          if (Number.isFinite(rawYaw) && Number.isFinite(rawPitch)) {
+            const clampedYaw = THREE.MathUtils.clamp(
+              rawYaw,
+              -MAX_YAW_RAD,
+              MAX_YAW_RAD
+            );
+            const clampedPitch = THREE.MathUtils.clamp(
+              rawPitch,
+              -MAX_PITCH_RAD,
+              MAX_PITCH_RAD
+            );
 
-          targetNeckYaw = clampedYaw * 0.4;
-          targetHeadYaw = clampedYaw * 0.6;
-          targetNeckPitch = clampedPitch * 0.4;
-          targetHeadPitch = clampedPitch * 0.6;
+            targetNeckYaw = clampedYaw * 0.4;
+            targetHeadYaw = clampedYaw * 0.6;
+            targetNeckPitch = clampedPitch * 0.4;
+            targetHeadPitch = clampedPitch * 0.6;
+          }
         }
       }
 
@@ -1497,35 +1702,51 @@ export function MixamoPatientModel({
       headAlpha
     );
 
-    if (bones.neck) {
-      scratchEuler.set(
+    if (
+      bones.neck &&
+      Number.isFinite(neckPitchOffsetRef.current) &&
+      Number.isFinite(neckYawOffsetRef.current) &&
+      Number.isFinite(neckRollOffsetRef.current)
+    ) {
+      _scratchEuler.set(
         neckPitchOffsetRef.current,
         neckYawOffsetRef.current,
         neckRollOffsetRef.current,
         'YXZ'
       );
-      scratchQuat.setFromEuler(scratchEuler);
-      bones.neck.quaternion.multiply(scratchQuat);
+      _scratchQuat.setFromEuler(_scratchEuler);
+      if (isFiniteQuat(_scratchQuat)) {
+        bones.neck.quaternion.multiply(_scratchQuat);
+      }
     }
-    if (bones.head) {
-      scratchEuler.set(
+    if (
+      bones.head &&
+      Number.isFinite(headPitchOffsetRef.current) &&
+      Number.isFinite(headYawOffsetRef.current) &&
+      Number.isFinite(headRollOffsetRef.current)
+    ) {
+      _scratchEuler.set(
         headPitchOffsetRef.current,
         headYawOffsetRef.current,
         headRollOffsetRef.current,
         'YXZ'
       );
-      scratchQuat.setFromEuler(scratchEuler);
-      bones.head.quaternion.multiply(scratchQuat);
+      _scratchQuat.setFromEuler(_scratchEuler);
+      if (isFiniteQuat(_scratchQuat)) {
+        bones.head.quaternion.multiply(_scratchQuat);
+      }
     }
 
-    // 5. Dawn breath vapor particles anchored directly inside Head bone
+    // 5. Dawn breath vapor particles anchored directly inside Head bone (pooled)
     if (breathGroupRef.current) {
       if (effectiveRR > 0) {
         breathGroupRef.current.visible = true;
         const freqHz = effectiveRR / 60;
         const exhaleCycle = (t * freqHz) % 1;
-        breathGroupRef.current.children.forEach((child, i) => {
-          const puff = breathPuffs[i];
+        const children = breathGroupRef.current.children;
+        for (let i = 0; i < children.length; i++) {
+          const child = children[i];
+          const puff = BREATH_PUFFS[i];
           const life = (exhaleCycle + puff.phaseOffset) % 1;
           const isExhale = life < 0.65;
           child.visible = isExhale;
@@ -1533,10 +1754,11 @@ export function MixamoPatientModel({
             const p = life / 0.65;
             child.position.set(puff.driftX * p, p * 0.08, p * 0.28);
             child.scale.setScalar(0.03 + p * 0.1);
-            const mat = (child as THREE.Mesh).material as THREE.MeshBasicMaterial;
-            mat.opacity = Math.sin(p * Math.PI) * 0.36;
+            if (i === 0) {
+              breathPool.mat.opacity = Math.sin(p * Math.PI) * 0.34;
+            }
           }
-        });
+        }
       } else {
         breathGroupRef.current.visible = false;
       }
@@ -1560,59 +1782,70 @@ export function MixamoPatientModel({
   const rightArmPrimaryBone = bones.rightForeArm ?? bones.rightArm;
   const wristbandBone = bones.leftHand ?? bones.leftForeArm;
 
+  const blobShadowPos: [number, number, number] =
+    patient.initialPose === 'SUPINE'
+      ? [0, 0.012, 0.12]
+      : patient.initialPose === 'WALKING_LIMP'
+        ? [0, 0.012, 0]
+        : [0, 0.012, 0.14];
+  const blobShadowScale: [number, number, number] =
+    patient.initialPose === 'SUPINE'
+      ? [0.42, 0.95, 1]
+      : patient.initialPose === 'WALKING_LIMP'
+        ? [0.44, 0.44, 1]
+        : [0.52, 0.68, 1];
+
   return (
     <group ref={rootRef} name={`patient-rig-${patient.id}`}>
+      {/* Shared Ground Blob Shadow (single CircleGeometry across all entities) */}
+      <mesh
+        geometry={SHARED_BLOB_SHADOW_GEO}
+        material={SHARED_BLOB_SHADOW_MAT}
+        position={blobShadowPos}
+        rotation={[-Math.PI / 2, 0, 0]}
+        scale={blobShadowScale}
+        raycast={NO_RAYCAST}
+      />
+
       {/* Cloned Mixamo Skinned Character */}
       <group ref={modelHolderRef}>
         <primitive object={clonedScene} />
       </group>
 
-      {/* Bone-Attached 6-Zone Clinical Hitboxes (with 1/rootScale inverse compensation) */}
+      {/* Bone-Attached 6-Part Body Hitboxes (with 1/rootScale inverse compensation & ~1.2x limb clearance) */}
       <BoneAttachedHitbox
         bone={bones.head}
         patientId={patient.id}
         zone="HEAD"
+        bodyPartKey="HEAD"
+        bodyPartLabel="머리"
         offset={[0, 0.1, 0.01]}
-        size={[0.3, 0.34, 0.3]}
-        isHighlighted={activeHoveredZone === 'HEAD'}
-        debugShowHitboxes={debugShowHitboxes}
-      />
-      <BoneAttachedHitbox
-        bone={bones.neck ?? bones.spine2}
-        patientId={patient.id}
-        zone="SHOULDER"
-        offset={bones.neck ? [0, 0.02, 0] : [0, 0.14, 0]}
-        size={[0.44, 0.16, 0.28]}
-        isHighlighted={activeHoveredZone === 'SHOULDER'}
+        size={[0.32, 0.36, 0.32]}
+        isHighlighted={activeBodyPartKey === 'HEAD'}
         debugShowHitboxes={debugShowHitboxes}
       />
       <BoneAttachedHitbox
         bone={bones.spine2}
         patientId={patient.id}
         zone="CHEST"
-        offset={[0, -0.02, 0.02]}
-        size={[0.38, 0.26, 0.32]}
-        isHighlighted={activeHoveredZone === 'CHEST'}
-        debugShowHitboxes={debugShowHitboxes}
-      />
-      <BoneAttachedHitbox
-        bone={bones.hips ?? bones.spine1}
-        patientId={patient.id}
-        zone="ABDOMEN"
-        offset={[0, 0.08, 0.02]}
-        size={[0.36, 0.26, 0.3]}
-        isHighlighted={activeHoveredZone === 'ABDOMEN'}
+        bodyPartKey="CHEST"
+        bodyPartLabel="가슴"
+        offset={[0, 0.0, 0.02]}
+        size={[0.42, 0.38, 0.34]}
+        isHighlighted={activeBodyPartKey === 'CHEST'}
         debugShowHitboxes={debugShowHitboxes}
       />
 
-      {/* Arms Hitboxes (Forearm + Upper Arm) */}
+      {/* Left Arm Hitboxes (Forearm + Upper Arm, ~1.2x radius clearance) */}
       <BoneAttachedHitbox
         bone={leftArmPrimaryBone}
         patientId={patient.id}
         zone="ARMS"
+        bodyPartKey="LEFT_ARM"
+        bodyPartLabel="왼팔"
         offset={[0, 0.1, 0]}
-        size={[0.25, 0.38, 0.25]}
-        isHighlighted={activeHoveredZone === 'ARMS'}
+        size={[0.3, 0.4, 0.3]}
+        isHighlighted={activeBodyPartKey === 'LEFT_ARM'}
         debugShowHitboxes={debugShowHitboxes}
         nameSuffix="-L-fore"
       />
@@ -1621,20 +1854,26 @@ export function MixamoPatientModel({
           bone={bones.leftArm}
           patientId={patient.id}
           zone="ARMS"
+          bodyPartKey="LEFT_ARM"
+          bodyPartLabel="왼팔"
           offset={[0, 0.13, 0]}
-          size={[0.25, 0.28, 0.25]}
-          isHighlighted={activeHoveredZone === 'ARMS'}
+          size={[0.3, 0.3, 0.3]}
+          isHighlighted={activeBodyPartKey === 'LEFT_ARM'}
           debugShowHitboxes={debugShowHitboxes}
           nameSuffix="-L-upper"
         />
       )}
+
+      {/* Right Arm Hitboxes (Forearm + Upper Arm, ~1.2x radius clearance) */}
       <BoneAttachedHitbox
         bone={rightArmPrimaryBone}
         patientId={patient.id}
         zone="ARMS"
+        bodyPartKey="RIGHT_ARM"
+        bodyPartLabel="오른팔"
         offset={[0, 0.1, 0]}
-        size={[0.25, 0.38, 0.25]}
-        isHighlighted={activeHoveredZone === 'ARMS'}
+        size={[0.3, 0.4, 0.3]}
+        isHighlighted={activeBodyPartKey === 'RIGHT_ARM'}
         debugShowHitboxes={debugShowHitboxes}
         nameSuffix="-R-fore"
       />
@@ -1643,22 +1882,26 @@ export function MixamoPatientModel({
           bone={bones.rightArm}
           patientId={patient.id}
           zone="ARMS"
+          bodyPartKey="RIGHT_ARM"
+          bodyPartLabel="오른팔"
           offset={[0, 0.13, 0]}
-          size={[0.25, 0.28, 0.25]}
-          isHighlighted={activeHoveredZone === 'ARMS'}
+          size={[0.3, 0.3, 0.3]}
+          isHighlighted={activeBodyPartKey === 'RIGHT_ARM'}
           debugShowHitboxes={debugShowHitboxes}
           nameSuffix="-R-upper"
         />
       )}
 
-      {/* Legs Hitboxes (Left/Right Thigh + Shin) */}
+      {/* Left Leg Hitboxes (Thigh + Shin, ~1.2x radius clearance) */}
       <BoneAttachedHitbox
         bone={bones.leftUpLeg}
         patientId={patient.id}
         zone="LEGS"
+        bodyPartKey="LEFT_LEG"
+        bodyPartLabel="왼다리"
         offset={[0, 0.2, 0]}
-        size={[0.26, 0.4, 0.26]}
-        isHighlighted={activeHoveredZone === 'LEGS'}
+        size={[0.31, 0.42, 0.31]}
+        isHighlighted={activeBodyPartKey === 'LEFT_LEG'}
         debugShowHitboxes={debugShowHitboxes}
         nameSuffix="-L-thigh"
       />
@@ -1666,19 +1909,25 @@ export function MixamoPatientModel({
         bone={bones.leftLeg}
         patientId={patient.id}
         zone="LEGS"
+        bodyPartKey="LEFT_LEG"
+        bodyPartLabel="왼다리"
         offset={[0, 0.2, 0]}
-        size={[0.25, 0.4, 0.25]}
-        isHighlighted={activeHoveredZone === 'LEGS'}
+        size={[0.3, 0.42, 0.3]}
+        isHighlighted={activeBodyPartKey === 'LEFT_LEG'}
         debugShowHitboxes={debugShowHitboxes}
         nameSuffix="-L-shin"
       />
+
+      {/* Right Leg Hitboxes (Thigh + Shin, ~1.2x radius clearance) */}
       <BoneAttachedHitbox
         bone={bones.rightUpLeg}
         patientId={patient.id}
         zone="LEGS"
+        bodyPartKey="RIGHT_LEG"
+        bodyPartLabel="오른다리"
         offset={[0, 0.2, 0]}
-        size={[0.26, 0.4, 0.26]}
-        isHighlighted={activeHoveredZone === 'LEGS'}
+        size={[0.31, 0.42, 0.31]}
+        isHighlighted={activeBodyPartKey === 'RIGHT_LEG'}
         debugShowHitboxes={debugShowHitboxes}
         nameSuffix="-R-thigh"
       />
@@ -1686,9 +1935,11 @@ export function MixamoPatientModel({
         bone={bones.rightLeg}
         patientId={patient.id}
         zone="LEGS"
+        bodyPartKey="RIGHT_LEG"
+        bodyPartLabel="오른다리"
         offset={[0, 0.2, 0]}
-        size={[0.25, 0.4, 0.25]}
-        isHighlighted={activeHoveredZone === 'LEGS'}
+        size={[0.3, 0.42, 0.3]}
+        isHighlighted={activeBodyPartKey === 'RIGHT_LEG'}
         debugShowHitboxes={debugShowHitboxes}
         nameSuffix="-R-shin"
       />
@@ -1711,7 +1962,7 @@ export function MixamoPatientModel({
         );
       })}
 
-      {/* Dawn Breath Vapor Particles anchored to Head Bone */}
+      {/* Dawn Breath Vapor Particles anchored to Head Bone (pooled 3 meshes) */}
       {bones.head &&
         createPortal(
           <group scale={headInvScale}>
@@ -1720,16 +1971,13 @@ export function MixamoPatientModel({
               position={[0, 0.04, 0.12]}
               visible={false}
             >
-              {breathPuffs.map((_, idx) => (
-                <mesh key={`breath-${idx}`} raycast={NO_RAYCAST}>
-                  <dodecahedronGeometry args={[0.45, 1]} />
-                  <meshBasicMaterial
-                    color="#e2e8f0"
-                    transparent
-                    opacity={0.3}
-                    depthWrite={false}
-                  />
-                </mesh>
+              {BREATH_PUFFS.map((_, idx) => (
+                <mesh
+                  key={`breath-${idx}`}
+                  geometry={breathPool.geo}
+                  material={breathPool.mat}
+                  raycast={NO_RAYCAST}
+                />
               ))}
             </group>
           </group>,
@@ -1740,13 +1988,21 @@ export function MixamoPatientModel({
       <CrtPerfusionIndicator
         bone={bones.leftHand ?? bones.leftForeArm}
         crtSeconds={vitals.crtSeconds}
-        isActive={isThisInspected && activeHoveredZone === 'ARMS'}
+        isActive={
+          isThisInspected &&
+          (activeBodyPartKey === 'LEFT_ARM' ||
+            activeBodyPartKey === 'RIGHT_ARM')
+        }
         triggerCount={crtTriggerVersion}
       />
       <CrtPerfusionIndicator
         bone={bones.rightHand ?? bones.rightForeArm}
         crtSeconds={vitals.crtSeconds}
-        isActive={isThisInspected && activeHoveredZone === 'ARMS'}
+        isActive={
+          isThisInspected &&
+          (activeBodyPartKey === 'LEFT_ARM' ||
+            activeBodyPartKey === 'RIGHT_ARM')
+        }
         triggerCount={crtTriggerVersion}
       />
 
@@ -1777,11 +2033,11 @@ export function MixamoPatientModel({
         createPortal(
           <group scale={leftLegInvScale}>
             <group position={[0, 0.2, 0]}>
-              <mesh position={[-0.075, 0, 0]} castShadow raycast={NO_RAYCAST}>
+              <mesh position={[-0.075, 0, 0]} raycast={NO_RAYCAST}>
                 <boxGeometry args={[0.03, 0.38, 0.11]} />
                 <meshStandardMaterial color="#f97316" roughness={0.45} />
               </mesh>
-              <mesh position={[0.075, 0, 0]} castShadow raycast={NO_RAYCAST}>
+              <mesh position={[0.075, 0, 0]} raycast={NO_RAYCAST}>
                 <boxGeometry args={[0.03, 0.38, 0.11]} />
                 <meshStandardMaterial color="#f97316" roughness={0.45} />
               </mesh>

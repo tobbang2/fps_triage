@@ -5,6 +5,7 @@ import {
   ActionKey,
   ActionLogEntry,
   BodyZone,
+  HoveredBodyPartInfo,
   PatientData,
   TriageTag,
 } from '../types/triage';
@@ -169,12 +170,15 @@ export interface TriageStoreState {
   showClinicalHints: boolean;
   debugShowHitboxes: boolean;
   isPointerLocked: boolean;
+  isWebglContextLost: boolean;
   isCrouching: boolean;
   isHeadlampOn: boolean;
   isInspecting: boolean;
+  zoomMultiplier: number;
   inspectedPatientId: string | null;
   hoveredPatientId: string | null;
   hoveredZone: BodyZone | null;
+  hoveredBodyPart: HoveredBodyPartInfo | null;
   selectedTag: TriageTag;
   vocalCallUsed: boolean;
   patients: PatientData[];
@@ -189,14 +193,17 @@ export interface TriageStoreState {
   toggleDebugHitboxes: () => void;
   setDebugShowHitboxes: (show: boolean) => void;
   setPointerLocked: (locked: boolean) => void;
+  setWebglContextLost: (lost: boolean) => void;
   setCrouching: (crouching: boolean) => void;
   toggleHeadlamp: () => void;
   setHeadlampOn: (on: boolean) => void;
   enterInspection: (patientId?: string | null) => void;
   exitInspection: () => void;
+  setZoomMultiplier: (zoom: number) => void;
   setInspectedPatientId: (patientId: string | null) => void;
   setHoveredPatientId: (patientId: string | null) => void;
   setHoveredZone: (zone: BodyZone | null) => void;
+  setHoveredBodyPart: (info: HoveredBodyPartInfo | null) => void;
   setSelectedTag: (tag: TriageTag) => void;
   triggerVocalWalkDirective: () => void;
   performZoneAction: (patientId: string, zone: BodyZone, key: ActionKey) => void;
@@ -211,12 +218,15 @@ export const useTriageStore = create<TriageStoreState>((set, get) => ({
     typeof window !== 'undefined' &&
     new URLSearchParams(window.location.search).get('debug') === 'hitboxes',
   isPointerLocked: false,
+  isWebglContextLost: false,
   isCrouching: false,
   isHeadlampOn: true,
   isInspecting: false,
+  zoomMultiplier: 1,
   inspectedPatientId: null,
   hoveredPatientId: null,
   hoveredZone: null,
+  hoveredBodyPart: null,
   selectedTag: 'RED',
   vocalCallUsed: false,
   patients: cloneInitialPatients(),
@@ -230,9 +240,11 @@ export const useTriageStore = create<TriageStoreState>((set, get) => ({
       isCrouching: false,
       isHeadlampOn: true,
       isInspecting: false,
+      zoomMultiplier: 1,
       inspectedPatientId: null,
       hoveredPatientId: null,
       hoveredZone: null,
+      hoveredBodyPart: null,
       vocalCallUsed: false,
       patients: cloneInitialPatients(),
       actionLogs: [],
@@ -251,9 +263,11 @@ export const useTriageStore = create<TriageStoreState>((set, get) => ({
         timeRemaining: 0,
         phase: 'FINISHED',
         isInspecting: false,
+        zoomMultiplier: 1,
         inspectedPatientId: null,
         hoveredPatientId: null,
         hoveredZone: null,
+        hoveredBodyPart: null,
       });
     } else {
       set({ timeRemaining: next });
@@ -265,9 +279,11 @@ export const useTriageStore = create<TriageStoreState>((set, get) => ({
     set({
       phase: 'FINISHED',
       isInspecting: false,
+      zoomMultiplier: 1,
       inspectedPatientId: null,
       hoveredPatientId: null,
       hoveredZone: null,
+      hoveredBodyPart: null,
     });
   },
 
@@ -281,9 +297,11 @@ export const useTriageStore = create<TriageStoreState>((set, get) => ({
       isCrouching: false,
       isHeadlampOn: true,
       isInspecting: false,
+      zoomMultiplier: 1,
       inspectedPatientId: null,
       hoveredPatientId: null,
       hoveredZone: null,
+      hoveredBodyPart: null,
       selectedTag: 'RED',
       vocalCallUsed: false,
       patients: cloneInitialPatients(),
@@ -302,6 +320,8 @@ export const useTriageStore = create<TriageStoreState>((set, get) => ({
   setDebugShowHitboxes: (show: boolean) => set({ debugShowHitboxes: show }),
 
   setPointerLocked: (locked: boolean) => set({ isPointerLocked: locked }),
+
+  setWebglContextLost: (lost: boolean) => set({ isWebglContextLost: lost }),
 
   setCrouching: (crouching: boolean) => set({ isCrouching: crouching }),
 
@@ -325,6 +345,8 @@ export const useTriageStore = create<TriageStoreState>((set, get) => ({
       hoveredZone: null,
     }),
 
+  setZoomMultiplier: (zoom: number) => set({ zoomMultiplier: zoom }),
+
   setInspectedPatientId: (patientId: string | null) =>
     set({ inspectedPatientId: patientId }),
 
@@ -332,6 +354,9 @@ export const useTriageStore = create<TriageStoreState>((set, get) => ({
     set({ hoveredPatientId: patientId }),
 
   setHoveredZone: (zone: BodyZone | null) => set({ hoveredZone: zone }),
+
+  setHoveredBodyPart: (info: HoveredBodyPartInfo | null) =>
+    set({ hoveredBodyPart: info }),
 
   setSelectedTag: (tag: TriageTag) => set({ selectedTag: tag }),
 

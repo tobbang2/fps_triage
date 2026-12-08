@@ -1,6 +1,5 @@
 import {
   Activity,
-  Check,
   CheckCircle2,
   Clock,
   Eye,
@@ -14,16 +13,12 @@ import {
 } from 'lucide-react';
 import { ZONE_ACTIONS } from '../../data/patients';
 import { useTriageStore } from '../../store/useTriageStore';
-import { BodyZone, PatientPose, TriageTag } from '../../types/triage';
-
-const ZONE_LABELS: Record<BodyZone, string> = {
-  HEAD: '머리 · HEAD',
-  SHOULDER: '어깨/의식 · SHOULDER',
-  CHEST: '흉부 · CHEST',
-  ABDOMEN: '복부/골반 · ABDOMEN',
-  ARMS: '상지/맥박 · ARMS',
-  LEGS: '하지/출혈 · LEGS',
-};
+import {
+  HoveredBodyPartInfo,
+  PatientData,
+  PatientPose,
+  TriageTag,
+} from '../../types/triage';
 
 const POSE_LABELS: Record<PatientPose, string> = {
   WALKING_LIMP: '보행 중 (절뚝임)',
@@ -179,6 +174,70 @@ function engageCanvasPointerLock(setPointerLocked: (locked: boolean) => void) {
   }
 }
 
+function BodyPartAimBadge({
+  hoveredBodyPart,
+  patient,
+  isInspecting,
+  offsetClass,
+}: {
+  hoveredBodyPart: HoveredBodyPartInfo;
+  patient: PatientData;
+  isInspecting: boolean;
+  offsetClass: string;
+}) {
+  const patientNum = patient.code.replace(/^P/i, '');
+  const actions = ZONE_ACTIONS[hoveredBodyPart.zone];
+
+  return (
+    <div
+      data-testid="body-part-hud"
+      className={`absolute ${offsetClass} top-1/2 -translate-y-1/2 w-60 rounded-lg bg-slate-950/88 backdrop-blur-md border border-cyan-400/55 px-3 py-2.5 shadow-2xl`}
+    >
+      <div
+        data-testid="body-part-hud-header"
+        className="flex items-center justify-between gap-2 text-xs font-mono font-bold text-cyan-200 border-b border-slate-700/80 pb-1.5 mb-1.5"
+      >
+        <span>
+          환자 #{patientNum} · {hoveredBodyPart.bodyPartLabel}
+        </span>
+        {!isInspecting && (
+          <span className="text-[10px] font-normal text-slate-400">
+            우클릭 처치
+          </span>
+        )}
+      </div>
+
+      <div className="space-y-1">
+        {actions.map((act) => {
+          const actionCode = `${hoveredBodyPart.zone}_${act.key}`;
+          const isDone = patient.state.performedActions.includes(actionCode);
+
+          return (
+            <div
+              key={act.key}
+              className={`flex items-center justify-between gap-2 px-1.5 py-0.5 rounded text-[11px] font-mono ${
+                isDone
+                  ? 'bg-emerald-950/55 border border-emerald-500/40 text-emerald-200'
+                  : 'bg-slate-900/65 border border-slate-800/80 text-slate-100'
+              }`}
+            >
+              <span className="truncate">
+                <span className="text-cyan-300 font-bold">[{act.key}]</span>{' '}
+                {act.label}
+              </span>
+              {isDone && (
+                <span className="text-[10px] font-semibold text-emerald-300 shrink-0">
+                  ✓ 처치 완료
+                </span>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 export function TacticalHud() {
   const phase = useTriageStore((s) => s.phase);
   const timeRemaining = useTriageStore((s) => s.timeRemaining);
@@ -187,9 +246,11 @@ export function TacticalHud() {
   const isCrouching = useTriageStore((s) => s.isCrouching);
   const isHeadlampOn = useTriageStore((s) => s.isHeadlampOn);
   const isInspecting = useTriageStore((s) => s.isInspecting);
+  const zoomMultiplier = useTriageStore((s) => s.zoomMultiplier);
   const inspectedPatientId = useTriageStore((s) => s.inspectedPatientId);
   const hoveredPatientId = useTriageStore((s) => s.hoveredPatientId);
   const hoveredZone = useTriageStore((s) => s.hoveredZone);
+  const hoveredBodyPart = useTriageStore((s) => s.hoveredBodyPart);
   const selectedTag = useTriageStore((s) => s.selectedTag);
   const vocalCallUsed = useTriageStore((s) => s.vocalCallUsed);
   const patients = useTriageStore((s) => s.patients);
@@ -215,6 +276,9 @@ export function TacticalHud() {
     : null;
   const inspectedPatient = inspectedPatientId
     ? patients.find((p) => p.id === inspectedPatientId) ?? null
+    : null;
+  const bodyPartPatient = hoveredBodyPart
+    ? patients.find((p) => p.id === hoveredBodyPart.patientId) ?? null
     : null;
 
   const isCriticalTime = timeRemaining <= 10;
@@ -339,34 +403,61 @@ export function TacticalHud() {
         <div className="absolute inset-0 flex items-center justify-center">
           <div className="relative flex items-center justify-center">
             <div
-              className={`absolute w-5 h-[2px] transition-colors ${
-                hoveredPatient
-                  ? 'bg-cyan-400 shadow-[0_0_8px_#22d3ee]'
-                  : 'bg-white/80'
+              data-testid="crosshair-reticle"
+              className={`relative flex items-center justify-center transition-transform duration-100 ${
+                hoveredBodyPart ? 'scale-125' : 'scale-100'
               }`}
-            />
-            <div
-              className={`absolute h-5 w-[2px] transition-colors ${
-                hoveredPatient
-                  ? 'bg-cyan-400 shadow-[0_0_8px_#22d3ee]'
-                  : 'bg-white/80'
-              }`}
-            />
-            <div
-              className={`w-1 h-1 rounded-full transition-colors ${
-                hoveredPatient ? 'bg-cyan-300' : 'bg-white'
-              }`}
-            />
+            >
+              <div
+                className={`absolute w-5 h-[2px] transition-colors ${
+                  hoveredBodyPart || hoveredPatient
+                    ? 'bg-cyan-300 shadow-[0_0_10px_#22d3ee]'
+                    : 'bg-white/80'
+                }`}
+              />
+              <div
+                className={`absolute h-5 w-[2px] transition-colors ${
+                  hoveredBodyPart || hoveredPatient
+                    ? 'bg-cyan-300 shadow-[0_0_10px_#22d3ee]'
+                    : 'bg-white/80'
+                }`}
+              />
+              <div
+                className={`w-1 h-1 rounded-full transition-colors ${
+                  hoveredBodyPart || hoveredPatient
+                    ? 'bg-emerald-300'
+                    : 'bg-white'
+                }`}
+              />
+            </div>
 
-            {hoveredPatient && (
-              <div className="absolute top-7 flex items-center gap-2 whitespace-nowrap px-3 py-1.5 rounded-md bg-slate-950/85 backdrop-blur-md border border-cyan-400/60 text-xs font-mono text-cyan-200 shadow-lg">
-                <span className="px-1.5 py-0.5 rounded bg-cyan-500/20 border border-cyan-400/50 font-bold text-white">
-                  {hoveredPatient.code}
-                </span>
-                <span>[우클릭] 정밀 진찰 · [좌클릭] 태그 부착</span>
+            {zoomMultiplier >= 1.1 && (
+              <div
+                data-testid="zoom-indicator"
+                className="absolute -top-7 left-1/2 -translate-x-1/2 px-1.5 py-0.5 rounded bg-slate-950/60 border border-cyan-400/35 text-[10px] font-mono tabular-nums text-cyan-200/85 tracking-wider backdrop-blur-sm"
+              >
+                {zoomMultiplier.toFixed(1)}x
               </div>
             )}
+
+            {hoveredBodyPart && bodyPartPatient && (
+              <BodyPartAimBadge
+                hoveredBodyPart={hoveredBodyPart}
+                patient={bodyPartPatient}
+                isInspecting={false}
+                offsetClass="left-5"
+              />
+            )}
           </div>
+
+          {(hoveredPatient || bodyPartPatient) && (
+            <div className="absolute bottom-24 left-1/2 -translate-x-1/2 flex items-center gap-2 whitespace-nowrap px-3 py-1.5 rounded-md bg-slate-950/85 backdrop-blur-md border border-cyan-400/60 text-xs font-mono text-cyan-200 shadow-lg">
+              <span className="px-1.5 py-0.5 rounded bg-cyan-500/20 border border-cyan-400/50 font-bold text-white">
+                {(hoveredPatient ?? bodyPartPatient)?.code}
+              </span>
+              <span>[우클릭 유지] 정밀 진찰(QWER) · [좌클릭] 태그 부착</span>
+            </div>
+          )}
         </div>
       )}
 
@@ -397,8 +488,8 @@ export function TacticalHud() {
           <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 flex items-center justify-center">
             <div
               className={`relative w-11 h-11 rounded-full border-2 flex items-center justify-center transition-all duration-150 ${
-                hoveredZone
-                  ? 'border-cyan-300 shadow-[0_0_16px_rgba(34,211,238,0.85)] scale-105'
+                hoveredBodyPart || hoveredZone
+                  ? 'border-cyan-300 shadow-[0_0_16px_rgba(34,211,238,0.85)] scale-110'
                   : 'border-cyan-400/70 shadow-[0_0_10px_rgba(34,211,238,0.35)]'
               }`}
             >
@@ -408,54 +499,33 @@ export function TacticalHud() {
               <div className="absolute -right-2 h-[1.5px] w-2 bg-cyan-300/80" />
               <div
                 className={`w-1.5 h-1.5 rounded-full transition-colors ${
-                  hoveredZone ? 'bg-cyan-200' : 'bg-cyan-400/90'
+                  hoveredBodyPart || hoveredZone ? 'bg-emerald-300' : 'bg-cyan-400/90'
                 }`}
               />
             </div>
 
-            {hoveredZone && (
-              <div className="absolute left-16 top-1/2 -translate-y-1/2 w-64 rounded-lg bg-slate-950/90 backdrop-blur-md border border-cyan-400/60 p-3 shadow-2xl">
-                <div className="flex items-center justify-between text-[11px] font-mono uppercase tracking-wider text-cyan-300 border-b border-slate-700/80 pb-1.5 mb-2 font-semibold">
-                  <span>{ZONE_LABELS[hoveredZone]}</span>
-                  <span className="text-[10px] text-slate-400">처치 선택</span>
-                </div>
-                <div className="space-y-1.5">
-                  {ZONE_ACTIONS[hoveredZone].map((act) => {
-                    const actionCode = `${hoveredZone}_${act.key}`;
-                    const isDone =
-                      inspectedPatient?.state.performedActions.includes(
-                        actionCode
-                      ) ?? false;
-
-                    return (
-                      <div
-                        key={act.key}
-                        className={`flex items-center justify-between gap-2 px-2 py-1 rounded text-xs font-mono ${
-                          isDone
-                            ? 'bg-emerald-950/50 border border-emerald-500/40 text-emerald-200'
-                            : 'bg-slate-900/70 border border-slate-800 text-slate-100'
-                        }`}
-                      >
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span className="inline-flex items-center justify-center w-5 h-5 rounded bg-cyan-500/25 border border-cyan-400/60 text-cyan-200 font-bold text-[11px] shrink-0">
-                            {act.key}
-                          </span>
-                          <span className="truncate">{act.label}</span>
-                        </div>
-                        {isDone && (
-                          <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
+            {zoomMultiplier >= 1.1 && (
+              <div
+                data-testid="zoom-indicator"
+                className="absolute top-14 left-1/2 -translate-x-1/2 px-1.5 py-0.5 rounded bg-slate-950/60 border border-cyan-400/35 text-[10px] font-mono tabular-nums text-cyan-200/85 tracking-wider backdrop-blur-sm"
+              >
+                {zoomMultiplier.toFixed(1)}x
               </div>
+            )}
+
+            {hoveredBodyPart && bodyPartPatient && (
+              <BodyPartAimBadge
+                hoveredBodyPart={hoveredBodyPart}
+                patient={bodyPartPatient}
+                isInspecting={true}
+                offsetClass="left-[calc(100%+14px)]"
+              />
             )}
           </div>
 
           {/* Bottom-Center ADS Hint */}
           <div className="absolute bottom-24 left-1/2 -translate-x-1/2 px-3.5 py-1.5 rounded-md bg-slate-950/85 backdrop-blur-md border border-cyan-400/50 text-xs font-mono text-cyan-300 shadow-lg">
-            [우클릭] 줌아웃 · [Q/W/E/R] 부위 처치 · [좌클릭 / 1~4] 태그 부여
+            [우클릭 떼기] 줌아웃 · [휠] 배율 미세조정 · [Q/W/E/R] 부위 처치 · [좌클릭 / 1~4] 태그 부여
           </div>
         </div>
       )}
@@ -803,8 +873,8 @@ export function TacticalHud() {
                     유도 방송
                   </div>
                   <div className="px-3 py-2 rounded bg-slate-900/70 border border-slate-800 text-slate-200">
-                    <span className="text-cyan-300 font-bold">우클릭 + QWER</span>{' '}
-                    정밀 진찰 · 부위 처치
+                    <span className="text-cyan-300 font-bold">우클릭 유지 / 휠</span>{' '}
+                    정밀 진찰 · 줌 (QWER 처치)
                   </div>
                   <div className="px-3 py-2 rounded bg-slate-900/70 border border-slate-800 text-slate-200">
                     <span className="text-cyan-300 font-bold">1~4 / 좌클릭</span>{' '}
