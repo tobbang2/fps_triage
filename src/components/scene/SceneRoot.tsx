@@ -1,6 +1,7 @@
 import { Bloom, EffectComposer, Vignette } from '@react-three/postprocessing';
 import { FirstPersonController } from '../player/FirstPersonController';
 import { HighwayEnvironment } from './HighwayEnvironment';
+import { PlayerPoseReporter } from './PlayerPoseReporter';
 import { Patients } from './Patients';
 import { Vehicles } from './Vehicles';
 
@@ -24,6 +25,7 @@ export function SceneRoot() {
 
       {/* Tactical 1st-Person FPS Controller + Right-Click Toggle Inspection */}
       <FirstPersonController />
+      <PlayerPoseReporter />
 
       {/* Post-processing: Bloom for emergency lightbar & hazards + Vignette */}
       <EffectComposer multisampling={0}>

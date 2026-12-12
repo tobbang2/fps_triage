@@ -1,3 +1,4 @@
+import { CompassStrip } from './CompassStrip';
 import {
   Activity,
   CheckCircle2,
@@ -308,6 +309,8 @@ export function TacticalHud() {
 
   return (
     <div className="pointer-events-none fixed inset-0 z-20 select-none">
+      {phase === 'PLAYING' && showClinicalHints && !isInspecting && <CompassStrip />}
+
       {/* 1. TOP TACTICAL BAR */}
       {phase === 'PLAYING' && (
         <header className="absolute top-3 left-3 right-3 z-20 flex flex-wrap items-center justify-between gap-3">
@@ -351,7 +354,7 @@ export function TacticalHud() {
             </div>
           </div>
 
-          {/* Center: 120s Countdown Timer */}
+          {/* Center: 180s Countdown Timer */}
           <div
             data-testid="mission-timer"
             className={`flex items-center gap-2 px-4 py-2 rounded-lg backdrop-blur-md border shadow-lg transition-colors ${
@@ -847,7 +850,7 @@ export function TacticalHud() {
                   임무 목표
                 </div>
                 <p className="text-slate-200 leading-relaxed">
-                  제한 시간 <span className="font-mono font-bold text-cyan-300">120초</span>{' '}
+                  제한 시간 <span className="font-mono font-bold text-cyan-300">180초</span>{' '}
                   내에 현장의 부상자{' '}
                   <span className="font-mono font-bold text-white">5명</span>을
                   START 중증도 분류 원칙에 따라 평가하고, 필수 응급 처치 후

@@ -195,23 +195,6 @@ function AmbulanceMesh({ collider }: { collider: VehicleCollider }) {
             />
           </mesh>
         ))}
-        {([-0.72, 0.72] as const).map((x, i) => (
-          <mesh
-            key={`amb-cone-${i}`}
-            position={[x, 0.64, -halfL - 3.4]}
-            rotation={[Math.PI / 2 + 0.06, 0, 0]}
-          >
-            <coneGeometry args={[1.4, 6.8, 14, 1, true]} />
-            <meshBasicMaterial
-              color="#dbeafe"
-              transparent
-              opacity={0.05}
-              depthWrite={false}
-              side={THREE.DoubleSide}
-              blending={THREE.AdditiveBlending}
-            />
-          </mesh>
-        ))}
 
         {/* Roof Emergency Lightbar */}
         <group position={[0, h + 0.04, -0.7]}>
@@ -421,24 +404,6 @@ function CrashedSedanMesh({ collider }: { collider: VehicleCollider }) {
         </mesh>
       ))}
 
-      {/* Headlight volumetric light cones */}
-      {([-0.64, 0.64] as const).map((x, idx) => (
-        <mesh
-          key={`hl-cone-${idx}`}
-          position={[x, 0.5, -halfL - 2.5]}
-          rotation={[Math.PI / 2 + 0.07, 0, 0]}
-        >
-          <coneGeometry args={[1.05, 5.0, 12, 1, true]} />
-          <meshBasicMaterial
-            color="#fef3c7"
-            transparent
-            opacity={0.045}
-            depthWrite={false}
-            side={THREE.DoubleSide}
-            blending={THREE.AdditiveBlending}
-          />
-        </mesh>
-      ))}
 
       {/* Red Taillights */}
       {([-0.64, 0.64] as const).map((x, idx) => (

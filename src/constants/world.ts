@@ -21,7 +21,7 @@ export const MEDIAN_OPEN_MIN_Z = -13.0;
 export const MEDIAN_OPEN_MAX_Z = 9.0;
 
 // Mission timer (seconds)
-export const MISSION_DURATION_SEC = 120;
+export const MISSION_DURATION_SEC = 180;
 
 // Green Triage Safe Zone (open area behind the ambulance)
 export const SAFE_ZONE_CENTER: [number, number, number] = [-3.4, 0, -16.5];
